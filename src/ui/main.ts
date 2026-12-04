@@ -191,10 +191,7 @@ function fitToViewport(announce = false) {
   const { w, h } = getEffectiveDimensions();
   if (!vw || !vh || !w || !h) return;
 
-  const pad = 24;
-  const availW = Math.max(32, vw - pad * 2);
-  const availH = Math.max(32, vh - pad * 2);
-  const fitScale = Math.min(availW / w, availH / h, 1);
+  const fitScale = Math.min(vw / w, vh / h);
 
   centerAtScale(fitScale, true);
   if (announce) showHud(`Fit (${Math.round(state.scale * 100)}%)`);
