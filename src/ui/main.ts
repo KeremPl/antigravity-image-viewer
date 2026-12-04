@@ -577,7 +577,7 @@ elBtnActual.addEventListener("click", () => {
   centerAtScale(1, false);
   showHud("100% (1:1)");
 });
-elBtnZoomLevel.addEventListener("click", () => {
+elZoomLevel.addEventListener("click", () => {
   if (state.isFit) {
     centerAtScale(1, false);
     showHud("100% (1:1)");
