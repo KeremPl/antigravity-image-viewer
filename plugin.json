@@ -2,6 +2,12 @@
   "name": "image-zoom-viewer",
   "displayName": "Image Zoom Viewer",
   "version": "1.0.0",
-  "description": "Custom Antigravity side-panel image viewer with smooth zoom, pan, 1:1 pixel inspection, rotation, and transparency background toggle.",
-  "logo": "assets/logo.svg"
+  "description": "Custom Antigravity side-panel image viewer with smooth cursor-centered zoom, pan, 1:1 pixel inspection, rotation, and background switching.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Kerem Pulcu",
+    "url": "https://github.com/KeremPl"
+  },
+  "homepage": "https://github.com/KeremPl/antigravity-image-viewer",
+  "repository": "https://github.com/KeremPl/antigravity-image-viewer"
 }
