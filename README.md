@@ -1,20 +1,19 @@
-# Antigravity Image Viewer
+# Antigravity Image Viewer & Gallery
 
-A native **MCP Apps** custom file viewer plugin for **Google Antigravity App (`v2.34.0+`)** that replaces the built-in side-panel image preview with a fast, interactive viewer supporting cursor-centered zoom, pan, 1:1 pixel inspection, rotation, flip, and transparency backgrounds — with zero host patching.
+A native **MCP Apps** plugin for **Google Antigravity App (`v2.34.0+`)** that ships two complementary side-panel tools with zero host patching:
+
+1. **Single-Click Image Zoom Viewer (`file` entrypoint):** Replaces Antigravity's built-in side-panel image preview for `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg`, `.bmp`, `.ico`, `.avif` with cursor-centered zoom, pan, 1:1 pixel inspection, rotation, flip, and background switching (`~20 KB` lightweight viewer).
+2. **0ms Image Gallery & Compare (`aux_pane` entrypoint):** A persistent side-panel gallery & comparator that stays mounted without remounting iframes, streams local images over a token-authenticated loopback server with background pre-decoding, and enables **instant 0ms `← / →` folder browsing**, **thumbnail filmstrip**, **A/B blink toggle (`Q`)**, **Side-by-Side synced zoom (`S`)**, **Split Curtain Slider (`C`)**, **View Lock (`L`)**, and **Drag & Drop / Paste**.
 
 ## Features
 
-- **Native replacement via MCP Apps `file` entrypoint** — automatically takes over image file tabs opened from chat `file://` links, the file tree, or the Overview panel.
-- **Smooth cursor-centered zoom (`5%` – `3200%`)** via mouse wheel, trackpad pinch, toolbar buttons, or keyboard.
-- **Click-and-drag pan** and arrow-key navigation.
-- **Edge-to-edge Fit & 1:1 Actual Size** toggle (including double-click toggle).
-- **Crisp pixel mode (`Auto` / `Crisp` / `Smooth`)** for inspecting pixel art, textures, and UI assets.
-- **Rotate 90° & Horizontal Flip** controls.
-- **Background switcher** (`Checkerboard` / `Dark` / `Light`) for checking transparent PNG/WebP/SVG assets.
-- **Theme-aware** — automatically follows Antigravity's light and dark host theme tokens.
-- **Zero-delay lightweight viewer (~20 KB HTML)** — custom minimal MCP Apps JSON-RPC bridge, pre-decoded image caching, and 60/120fps `rAF` pan/zoom.
-- **Built-in instant A/B tab strip & View Lock** — when multiple images are opened in the same viewer frame, a compact tab bar lets you switch in `< 1 ms`, toggle A/B (`Q`), and lock zoom/pan (`L`) to compare variants.
-- **Zero context pollution** — `file` entrypoint tools are hidden from the model by Antigravity.
+- **Native `file` viewer replacement** — single-click any image file or `file://` link for smooth zoom & pan (`5%` – `3200%`), edge-to-edge Fit, `1:1` actual pixels, rotate, flip, crisp pixel mode, and Checker/Dark/Light backgrounds.
+- **Persistent 0ms Folder Gallery (`Image Gallery` in `+` / Plugins menu or via agent)** — browse entire folders instantly like Windows Photos, navigate subfolders, paste any path, or drag & drop local images.
+- **Pro Comparison Modes:**
+  - **A/B Blink (`Q`)** — instant 0ms flip between Image A and Image B with locked zoom/pan.
+  - **Side-by-Side (`S`)** — synchronized zoom & pan across two images simultaneously (even across different resolutions).
+  - **Split Slider (`C`)** — draggable vertical curtain wipe overlaying A and B with synced zoom/pan.
+- **Theme-aware** — follows Antigravity's light/dark theme variables automatically.
 
 ## Supported Formats
 
@@ -22,9 +21,7 @@ A native **MCP Apps** custom file viewer plugin for **Google Antigravity App (`v
 
 ## Installation
 
-Pre-built `dist/server.mjs` and `dist/viewer.html` are included, so no build step is required to install.
-
-### Option 1: Clone directly into Antigravity's plugins folder
+Pre-built `dist/server.mjs`, `dist/viewer.html`, and `dist/gallery.html` are included, so no build step is required.
 
 **macOS / Linux:**
 ```bash
@@ -36,33 +33,36 @@ git clone https://github.com/KeremPl/antigravity-image-viewer.git ~/.gemini/conf
 git clone https://github.com/KeremPl/antigravity-image-viewer.git "$env:USERPROFILE\.gemini\config\plugins\image-zoom-viewer"
 ```
 
-Antigravity automatically discovers plugins in `~/.gemini/config/plugins/`. Click any image file or `file://` image link to open it in the side panel (restart the MCP server from **Customizations → Installed → Image Zoom Viewer** if it doesn't activate immediately).
+Antigravity discovers plugins in `~/.gemini/config/plugins/` automatically.
+- **Single-click viewer:** Click any image file or `file://` link.
+- **0ms Gallery & Compare:** Open **Image Gallery** from the side panel **`+`** menu / **Overview → Plugins**, or ask the agent to open a folder or image list in `open_image_gallery`.
 
 ## Controls & Shortcuts
 
 | Action | Control / Shortcut |
 | --- | --- |
-| Zoom in / out (cursor-centered) | Mouse wheel / Trackpad pinch |
-| Zoom in / out (step) | `+` / `-` |
-| Pan | Click & drag, or Arrow keys (`Shift` for faster) |
+| Zoom in / out (cursor-centered) | Mouse wheel / Trackpad pinch / `+` `-` |
+| Pan | Click & drag, or Arrow keys |
 | Toggle Fit ↔ `100%` (or `200%`) | Double-click canvas |
-| Fit to view | `F` or `0` |
-| Actual size (`1:1`) | `1` |
+| Fit to view / Actual size (`1:1`) | `F` or `0` / `1` |
 | Rotate 90° CW / CCW | `R` / `Shift+R` |
 | Flip horizontal | `H` |
-| Cycle pixel mode (`Auto` / `Crisp` / `Smooth`) | `P` |
-| Cycle background (`Checker` / `Dark` / `Light`) | `B` |
-| Quick A/B flip (when ≥ 2 images cached in frame) | `Q` |
-| Lock zoom & pan across image switches | `L` |
-| Previous / Next cached image tab | `[` / `]` or `PageUp` / `PageDown` |
-
-> **Tip — Keeping multiple tabs open in Antigravity:** Antigravity opens files in an italic *Preview Tab* by default (the next click replaces it). **Double-click the tab title** in Antigravity's side panel to keep it open as a permanent tab so additional images open beside it.
+| Crisp pixel mode (`Auto` / `Crisp` / `Smooth`) | `P` |
+| Background (`Checker` / `Dark` / `Light`) | `B` |
+| **Gallery:** 0ms Prev / Next image | `←` / `→` (in Fit) or `[` / `]` or `PageUp` / `PageDown` |
+| **Gallery:** Assign Compare B | Right-click or `Shift+Click` thumbnail (or hover **Set B**) |
+| **Gallery:** A/B Blink Toggle | `Q` |
+| **Gallery:** Side-by-Side Synced Compare | `S` |
+| **Gallery:** Split Curtain Slider Compare | `C` |
+| **Gallery:** Lock zoom & pan across switches | `L` |
+| **Gallery:** Toggle bottom filmstrip | `T` |
 
 ## Requirements & Notes
 
-- Requires **Antigravity App `v2.34.0+`** (MCP Apps `com.google.antigravity/ui` `file` entrypoint).
-- Antigravity's `antigravity-file://` resource reader enforces a **10 MiB** file size limit per file.
-- Update-safe: lives entirely inside your user plugin directory and never modifies Antigravity's application binaries.
+- Requires **Antigravity App `v2.34.0+`**.
+- The single-click `file` viewer uses Antigravity's `antigravity-file://` reader (**10 MiB** host limit).
+- The `Image Gallery` (`aux_pane`) streams allowlisted local images directly over `127.0.0.1` with a per-session random token (no 10 MiB cap, with automatic MCP fallback).
+- Update-safe: lives entirely in your user plugins folder without modifying Antigravity binaries.
 
 ## Development
 
@@ -71,10 +71,6 @@ npm install
 npm run build
 agy plugin validate . --strict
 ```
-
-- `src/server.mjs` — Stdio MCP server registering the `file` entrypoint tool and `ui://image-zoom-viewer/viewer.html` resource.
-- `src/ui/` — Self-contained TypeScript/CSS/HTML viewer bundled into `dist/viewer.html` via `esbuild`.
-- Because Antigravity fetches `ui://` resources fresh on each tab mount, UI edits apply as soon as you rebuild and reload the tab.
 
 ## License
 

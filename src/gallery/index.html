@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Image Gallery & Compare</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body data-bg="checker" data-mode="single">
+  <div class="gallery-shell">
+    <!-- Row 1: Path & Folder Navigation -->
+    <div class="path-bar">
+      <button id="btn-up" class="btn icon-btn" type="button" title="Parent folder (Backspace)" disabled>↑</button>
+      <form id="path-form" class="path-form">
+        <input
+          id="path-input"
+          class="path-input"
+          type="text"
+          spellcheck="false"
+          autocomplete="off"
+          placeholder="Paste folder or image path (Enter to open) — or drag & drop images…"
+        />
+        <button id="btn-go" class="btn text-btn" type="submit" title="Open path">Open</button>
+      </form>
+      <button id="btn-refresh" class="btn icon-btn" type="button" title="Refresh folder">↻</button>
+      <button id="btn-subfolders" class="btn text-btn hidden" type="button" title="Toggle subfolders">Folders</button>
+    </div>
+
+    <!-- Optional Subfolders drawer -->
+    <div id="subdir-bar" class="subdir-bar hidden"></div>
+
+    <!-- Row 2: Controls & Compare Modes -->
+    <header class="toolbar" role="toolbar" aria-label="Gallery controls">
+      <div class="toolbar-group">
+        <button id="btn-prev" class="btn icon-btn" type="button" title="Previous image (← / [ / PageUp)">‹</button>
+        <span id="nav-counter" class="nav-counter">0 / 0</span>
+        <button id="btn-next" class="btn icon-btn" type="button" title="Next image (→ / ] / PageDown)">›</button>
+        <span class="sep" aria-hidden="true"></span>
+        <div class="segmented" role="group" aria-label="Compare mode">
+          <button id="btn-mode-single" class="btn text-btn active" type="button" title="Single view (Esc)">Single</button>
+          <button id="btn-mode-ab" class="btn text-btn" type="button" title="0ms A/B Blink Toggle (Q)">A/B</button>
+          <button id="btn-mode-side" class="btn text-btn" type="button" title="Side-by-Side Synced Compare (S)">Side</button>
+          <button id="btn-mode-split" class="btn text-btn" type="button" title="Split Curtain Slider Compare (C)">Split</button>
+        </div>
+      </div>
+
+      <div class="toolbar-group">
+        <button id="btn-zoom-out" class="btn icon-btn" type="button" title="Zoom out (-)">−</button>
+        <button id="btn-zoom-level" class="btn zoom-readout" type="button" title="Toggle Fit / 100%">100%</button>
+        <button id="btn-zoom-in" class="btn icon-btn" type="button" title="Zoom in (+)">+</button>
+        <button id="btn-fit" class="btn text-btn" type="button" title="Fit to view (F / 0)">Fit</button>
+        <button id="btn-actual" class="btn text-btn" type="button" title="Actual 1:1 pixels (1)">1:1</button>
+        <span class="sep" aria-hidden="true"></span>
+        <button id="btn-lock" class="btn text-btn" type="button" title="Lock zoom & pan across switches (L)">Lock</button>
+        <button id="btn-rotate" class="btn icon-btn" type="button" title="Rotate 90° (R)">↻</button>
+        <button id="btn-flip" class="btn icon-btn" type="button" title="Flip horizontal (H)">⇄</button>
+        <button id="btn-pixel" class="btn text-btn" type="button" title="Crisp pixels (P)">Px</button>
+        <button id="btn-bg" class="btn text-btn" type="button" title="Background: Checker / Dark / Light (B)">BG</button>
+        <button id="btn-filmstrip" class="btn text-btn active" type="button" title="Toggle filmstrip (T)">Strip</button>
+      </div>
+    </header>
+
+    <!-- Main Canvas Area -->
+    <main id="workspace" class="workspace" tabindex="0">
+      <!-- Pane A (Single, Side-Left, or Split Base) -->
+      <div id="pane-a" class="pane pane-a">
+        <div id="stage-a" class="stage">
+          <img id="img-a" class="viewer-image is-empty" alt="" draggable="false" />
+        </div>
+        <!-- Split Overlay inside Pane A -->
+        <div id="split-layer" class="split-layer hidden">
+          <div id="stage-split" class="stage">
+            <img id="img-split" class="viewer-image is-empty" alt="" draggable="false" />
+          </div>
+        </div>
+        <div id="split-divider" class="split-divider hidden" aria-label="Drag to compare">
+          <div class="split-knob">⇆</div>
+        </div>
+        <div id="badge-a" class="pane-badge hidden"></div>
+        <div id="badge-split-b" class="pane-badge pane-badge-right hidden"></div>
+      </div>
+
+      <!-- Pane B (Side-Right) -->
+      <div id="pane-b" class="pane pane-b hidden">
+        <div id="stage-b" class="stage">
+          <img id="img-b" class="viewer-image is-empty" alt="" draggable="false" />
+        </div>
+        <div id="badge-b" class="pane-badge pane-badge-b hidden"></div>
+      </div>
+
+      <!-- Empty / Quick Start Overlay -->
+      <div id="empty-overlay" class="empty-overlay">
+        <div class="empty-card">
+          <div class="empty-title">Image Gallery &amp; Compare</div>
+          <div id="empty-sub" class="empty-sub">
+            Paste a folder or image path above, ask the agent to open images here, or drag &amp; drop files onto this panel.
+          </div>
+          <div id="quick-places" class="quick-places"></div>
+          <div class="empty-hints">
+            <span><kbd>←</kbd> <kbd>→</kbd> 0ms Browse</span>
+            <span><kbd>Q</kbd> A/B Blink</span>
+            <span><kbd>S</kbd> Side-by-Side</span>
+            <span><kbd>C</kbd> Split Slider</span>
+            <span><kbd>L</kbd> Lock Zoom</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Drop Target Overlay -->
+      <div id="drop-overlay" class="drop-overlay hidden">
+        <div class="drop-box">Drop image files to inspect &amp; compare</div>
+      </div>
+
+      <div id="hud" class="hud" aria-live="polite"></div>
+    </main>
+
+    <!-- Bottom Thumbnail Filmstrip -->
+    <footer id="filmstrip" class="filmstrip hidden" aria-label="Image filmstrip">
+      <div id="filmstrip-meta" class="filmstrip-meta">
+        <span id="meta-active" class="meta-active"></span>
+        <span id="meta-hint" class="meta-hint">Click = A · Right-click / Shift+Click = Compare B</span>
+      </div>
+      <div id="thumb-list" class="thumb-list"></div>
+    </footer>
+  </div>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

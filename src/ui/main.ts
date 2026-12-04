@@ -19,20 +19,6 @@ type ResourceResponse = {
   contents?: ResourceItem[];
 };
 
-type CachedImage = {
-  id: string;
-  resourceUri: string;
-  name: string;
-  url: string;
-  isBlobUrl: boolean;
-  byteLength: number;
-  naturalWidth: number;
-  naturalHeight: number;
-  img: HTMLImageElement;
-  fingerprint: string;
-  lastUsedAt: number;
-};
-
 type Uint8ArrayWithBase64 = Uint8ArrayConstructor & {
   fromBase64?: (base64: string) => Uint8Array;
 };
@@ -41,8 +27,6 @@ type BgMode = "checker" | "dark" | "light";
 
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 32;
-const MAX_CACHE_ENTRIES = 24;
-const MAX_CACHE_BYTES = 128 * 1024 * 1024;
 const LOADING_INDICATOR_DELAY_MS = 180;
 
 const BG_MODES: BgMode[] = ["checker", "dark", "light"];
@@ -70,10 +54,6 @@ let elImage = document.getElementById("image") as HTMLImageElement;
 const elFileName = document.getElementById("file-name") as HTMLSpanElement;
 const elFileInfo = document.getElementById("file-info") as HTMLSpanElement;
 const elLoadingIndicator = document.getElementById("loading-indicator") as HTMLSpanElement;
-const elTabStrip = document.getElementById("tab-strip") as HTMLDivElement;
-const elTabList = document.getElementById("tab-list") as HTMLDivElement;
-const elBtnAb = document.getElementById("btn-ab") as HTMLButtonElement;
-const elBtnLock = document.getElementById("btn-lock") as HTMLButtonElement;
 const elZoomLevel = document.getElementById("btn-zoom-level") as HTMLButtonElement;
 const elBtnZoomOut = document.getElementById("btn-zoom-out") as HTMLButtonElement;
 const elBtnZoomIn = document.getElementById("btn-zoom-in") as HTMLButtonElement;
@@ -98,7 +78,6 @@ const state = {
   ty: 0,
   rotation: 0,
   flipX: false,
-  lockView: false,
   pixelMode: "auto" as "auto" | "on" | "off",
   bgIndex: 0,
   naturalWidth: 0,
@@ -106,9 +85,8 @@ const state = {
   byteLength: 0,
   isFit: true,
   hasImage: false,
-  activeId: "",
-  previousId: "",
   requestedUri: "",
+  objectUrl: "",
   loadSeq: 0,
   dragging: false,
   dragStartX: 0,
@@ -135,12 +113,6 @@ const uiCache = {
   pixelMode: "",
   pixelated: false,
 };
-
-const sessionTabs: CachedImage[] = [];
-const uriToEntry = new Map<string, CachedImage>();
-const inFlightReads = new Map<string, Promise<ResourceResponse>>();
-let cacheTotalBytes = 0;
-let nextEntryId = 1;
 
 const diag = {
   phase: "boot",
@@ -183,19 +155,6 @@ function base64ByteLength(b64: string): number {
   return Math.floor((len * 3) / 4) - padding;
 }
 
-function computePayloadFingerprint(item: ResourceItem): string {
-  const raw =
-    typeof item.blob === "string"
-      ? item.blob
-      : typeof item.text === "string"
-        ? item.text
-        : "";
-  const len = raw.length;
-  if (len <= 192) return `${len}:${raw}`;
-  const mid = len >> 1;
-  return `${len}:${raw.slice(0, 64)}:${raw.slice(mid - 32, mid + 32)}:${raw.slice(len - 64)}`;
-}
-
 function createImageSource(
   item: ResourceItem,
   mime: string,
@@ -212,7 +171,7 @@ function createImageSource(
           byteLength: bytes.byteLength,
         };
       } catch {
-        // Fall through to native data: URL
+        // Fall through to data URL
       }
     }
     return {
@@ -275,134 +234,6 @@ function loadAndDecodeImage(
 
     img.src = src;
   });
-}
-
-function releaseEntry(entry: CachedImage) {
-  cacheTotalBytes = Math.max(0, cacheTotalBytes - entry.byteLength);
-  for (const [uri, mapped] of uriToEntry) {
-    if (mapped === entry) {
-      uriToEntry.delete(uri);
-    }
-  }
-  if (entry.isBlobUrl && elImage !== entry.img) {
-    URL.revokeObjectURL(entry.url);
-  }
-}
-
-function enforceCacheLimit() {
-  while (
-    sessionTabs.length > MAX_CACHE_ENTRIES ||
-    (cacheTotalBytes > MAX_CACHE_BYTES && sessionTabs.length > 2)
-  ) {
-    // Evict least-recently-used tab that is not currently active or previous A/B target
-    let victimIdx = -1;
-    let oldestTime = Infinity;
-    for (let i = 0; i < sessionTabs.length; i++) {
-      const tab = sessionTabs[i];
-      if (tab.id === state.activeId || tab.id === state.previousId) continue;
-      if (tab.lastUsedAt < oldestTime) {
-        oldestTime = tab.lastUsedAt;
-        victimIdx = i;
-      }
-    }
-    if (victimIdx < 0) break;
-    const [victim] = sessionTabs.splice(victimIdx, 1);
-    releaseEntry(victim);
-  }
-}
-
-function upsertSessionEntry(entry: CachedImage): CachedImage {
-  // Reuse existing tab if same filename + content fingerprint (handles new UUID on reopen)
-  const existing = sessionTabs.find(
-    (t) => t.name === entry.name && t.fingerprint === entry.fingerprint,
-  );
-  if (existing) {
-    if (entry.isBlobUrl && entry.url !== existing.url) {
-      URL.revokeObjectURL(entry.url);
-    }
-    existing.resourceUri = entry.resourceUri;
-    existing.lastUsedAt = Date.now();
-    uriToEntry.set(entry.resourceUri, existing);
-    return existing;
-  }
-
-  sessionTabs.push(entry);
-  uriToEntry.set(entry.resourceUri, entry);
-  cacheTotalBytes += entry.byteLength;
-  enforceCacheLimit();
-  return entry;
-}
-
-function renderTabStrip() {
-  const show = sessionTabs.length >= 2;
-  const wasHidden = elTabStrip.classList.contains("hidden");
-  elTabStrip.classList.toggle("hidden", !show);
-
-  if (show) {
-    elTabList.textContent = "";
-    for (const tab of sessionTabs) {
-      const btn = document.createElement("div");
-      btn.className = "tab-item" + (tab.id === state.activeId ? " active" : "");
-      btn.setAttribute("role", "tab");
-      btn.setAttribute("aria-selected", String(tab.id === state.activeId));
-      btn.title = `${tab.name} (${tab.naturalWidth} × ${tab.naturalHeight})`;
-
-      const label = document.createElement("span");
-      label.className = "tab-label";
-      label.textContent = tab.name;
-
-      const close = document.createElement("button");
-      close.type = "button";
-      close.className = "tab-close";
-      close.textContent = "×";
-      close.title = `Close ${tab.name}`;
-      close.addEventListener("click", (e) => {
-        e.stopPropagation();
-        closeSessionTab(tab.id);
-      });
-
-      btn.addEventListener("click", () => {
-        if (tab.id !== state.activeId) {
-          switchToEntry(tab, 0, "instant");
-        }
-      });
-
-      btn.appendChild(label);
-      btn.appendChild(close);
-      elTabList.appendChild(btn);
-
-      if (tab.id === state.activeId) {
-        btn.scrollIntoView({ block: "nearest", inline: "nearest" });
-      }
-    }
-
-    elBtnLock.classList.toggle("active", state.lockView);
-  }
-
-  if (wasHidden !== !show) {
-    updateViewportMetrics();
-    if (state.isFit && state.naturalWidth) {
-      fitToViewport(false);
-    }
-  }
-}
-
-function closeSessionTab(id: string) {
-  const idx = sessionTabs.findIndex((t) => t.id === id);
-  if (idx < 0 || sessionTabs.length <= 1) return;
-
-  const [removed] = sessionTabs.splice(idx, 1);
-  if (state.previousId === id) {
-    state.previousId = "";
-  }
-
-  if (state.activeId === id) {
-    const next = sessionTabs[Math.min(idx, sessionTabs.length - 1)];
-    switchToEntry(next, 0, "instant");
-  } else {
-    renderTabStrip();
-  }
-  releaseEntry(removed);
 }
 
 function setLoadingIndicator(active: boolean) {
@@ -611,12 +442,6 @@ function toggleFlip() {
   showHud(state.flipX ? "Flipped" : "Unflipped");
 }
 
-function toggleLockView() {
-  state.lockView = !state.lockView;
-  elBtnLock.classList.toggle("active", state.lockView);
-  showHud(state.lockView ? "View Locked" : "View Unlocked");
-}
-
 function cycleBackground() {
   state.bgIndex = (state.bgIndex + 1) % BG_MODES.length;
   const mode = BG_MODES[state.bgIndex];
@@ -662,76 +487,6 @@ function updateMetaBar(name: string) {
   elFileInfo.title = state.lastLoadInfo;
 }
 
-function switchToEntry(entry: CachedImage, loadMs: number, modeLabel: string) {
-  const prevNw = state.naturalWidth;
-  const prevNh = state.naturalHeight;
-  const keepTransform = state.lockView && state.hasImage && !state.isFit;
-
-  if (state.activeId && state.activeId !== entry.id) {
-    state.previousId = state.activeId;
-  }
-  state.activeId = entry.id;
-  entry.lastUsedAt = Date.now();
-
-  state.naturalWidth = entry.naturalWidth;
-  state.naturalHeight = entry.naturalHeight;
-  state.byteLength = entry.byteLength;
-  state.hasImage = true;
-  state.lastLoadInfo = `${Math.round(loadMs)} ms · ${modeLabel} (boot ${Math.round(performance.now() - bootTime)} ms)`;
-
-  if (elImage !== entry.img) {
-    elStage.replaceChild(entry.img, elImage);
-    elImage = entry.img;
-  }
-  elImage.classList.remove("is-empty");
-
-  renderTabStrip();
-
-  if (keepTransform && prevNw && prevNh) {
-    // Preserve normalized viewport center across images of same or different size
-    const vw = state.viewportWidth || elViewport.clientWidth;
-    const vh = state.viewportHeight || elViewport.clientHeight;
-    const centerRatioX = (vw / 2 - state.tx) / (prevNw * state.scale);
-    const centerRatioY = (vh / 2 - state.ty) / (prevNh * state.scale);
-    state.tx = vw / 2 - centerRatioX * entry.naturalWidth * state.scale;
-    state.ty = vh / 2 - centerRatioY * entry.naturalHeight * state.scale;
-    applyTransformNow();
-  } else {
-    state.rotation = 0;
-    state.flipX = false;
-    fitToViewport(false);
-  }
-
-  updatePixelRendering(true);
-  updateMetaBar(entry.name);
-  hideStatus();
-  setLoadingIndicator(false);
-}
-
-function switchRelativeTab(delta: number) {
-  const count = sessionTabs.length;
-  if (count < 2) return;
-  const curIdx = sessionTabs.findIndex((t) => t.id === state.activeId);
-  const nextIdx = (((curIdx < 0 ? 0 : curIdx) + delta) % count + count) % count;
-  const target = sessionTabs[nextIdx];
-  if (target && target.id !== state.activeId) {
-    switchToEntry(target, 0, "instant");
-    showHud(`${nextIdx + 1}/${count} · ${target.name}`);
-  }
-}
-
-function toggleAbImage() {
-  if (sessionTabs.length < 2) return;
-  let target = sessionTabs.find((t) => t.id === state.previousId);
-  if (!target || target.id === state.activeId) {
-    target = sessionTabs.find((t) => t.id !== state.activeId);
-  }
-  if (target) {
-    switchToEntry(target, 0, "A/B");
-    showHud(target.name);
-  }
-}
-
 function findFileDeep(obj: unknown, depth = 0): FileDescriptor | null {
   if (!obj || typeof obj !== "object" || depth > 5) return null;
   if (Array.isArray(obj)) {
@@ -766,7 +521,7 @@ function findFileDeep(obj: unknown, depth = 0): FileDescriptor | null {
   return null;
 }
 
-const app = new LiteMcpApp({ name: "image-zoom-viewer", version: "1.1.0" });
+const app = new LiteMcpApp({ name: "image-zoom-viewer", version: "1.2.0" });
 
 app.onevent = (method) => {
   if (diag.events.length < 20) {
@@ -774,46 +529,23 @@ app.onevent = (method) => {
   }
 };
 
-function readResourceDeduped(uri: string): Promise<ResourceResponse> {
-  const existing = inFlightReads.get(uri);
-  if (existing) return existing;
-
-  const promise = app
-    .readServerResource<ResourceResponse>(uri)
-    .finally(() => {
-      inFlightReads.delete(uri);
-    });
-
-  inFlightReads.set(uri, promise);
-  return promise;
-}
-
 async function loadFromHostResource(file: FileDescriptor) {
   if (!state.connected) {
     state.pendingFile = file;
     return;
   }
+  if (state.requestedUri === file.resourceUri) return;
 
   const t0 = performance.now();
-  const cached = uriToEntry.get(file.resourceUri);
-  if (cached) {
-    state.requestedUri = file.resourceUri;
-    diag.phase = "ready";
-    switchToEntry(cached, performance.now() - t0, "cache");
-    return;
-  }
-
-  if (state.requestedUri === file.resourceUri) return;
   const mySeq = ++state.loadSeq;
   state.requestedUri = file.resourceUri;
-
   diag.phase = `reading:${file.name}`;
   elFileName.textContent = file.name;
   elFileName.title = file.name;
   setLoadingIndicator(true);
 
   try {
-    const res = await readResourceDeduped(file.resourceUri);
+    const res = await app.readServerResource<ResourceResponse>(file.resourceUri);
     if (mySeq !== state.loadSeq) return;
 
     const item = res?.contents?.[0];
@@ -823,21 +555,8 @@ async function loadFromHostResource(file: FileDescriptor) {
 
     diag.phase = `decoding:${file.name}`;
     const mime = inferMimeType(file.name, item.mimeType);
-    const fingerprint = computePayloadFingerprint(item);
-
-    // Fast-path: if identical content is already decoded in memory (new UUID for same image)
-    const dup = sessionTabs.find(
-      (t) => t.name === file.name && t.fingerprint === fingerprint,
-    );
-    if (dup) {
-      dup.resourceUri = file.resourceUri;
-      uriToEntry.set(file.resourceUri, dup);
-      diag.phase = "ready";
-      switchToEntry(dup, performance.now() - t0, "cache");
-      return;
-    }
-
     const source = createImageSource(item, mime);
+
     let decodedImg: HTMLImageElement;
     try {
       decodedImg = await loadAndDecodeImage(source.url, file.name, mime);
@@ -846,23 +565,33 @@ async function loadFromHostResource(file: FileDescriptor) {
       throw decodeErr;
     }
 
-    const entry = upsertSessionEntry({
-      id: `t${nextEntryId++}`,
-      resourceUri: file.resourceUri,
-      name: file.name,
-      url: source.url,
-      isBlobUrl: source.isBlobUrl,
-      byteLength: source.byteLength,
-      naturalWidth: decodedImg.naturalWidth || decodedImg.width || 512,
-      naturalHeight: decodedImg.naturalHeight || decodedImg.height || 512,
-      img: decodedImg,
-      fingerprint,
-      lastUsedAt: Date.now(),
-    });
+    if (mySeq !== state.loadSeq) {
+      if (source.isBlobUrl) URL.revokeObjectURL(source.url);
+      return;
+    }
 
-    if (mySeq !== state.loadSeq) return;
+    if (state.objectUrl) {
+      URL.revokeObjectURL(state.objectUrl);
+    }
+    state.objectUrl = source.isBlobUrl ? source.url : "";
+    state.naturalWidth = decodedImg.naturalWidth || decodedImg.width || 512;
+    state.naturalHeight = decodedImg.naturalHeight || decodedImg.height || 512;
+    state.byteLength = source.byteLength;
+    state.hasImage = true;
+    state.rotation = 0;
+    state.flipX = false;
+    state.lastLoadInfo = `${Math.round(performance.now() - t0)} ms (boot ${Math.round(performance.now() - bootTime)} ms)`;
     diag.phase = "ready";
-    switchToEntry(entry, performance.now() - t0, "rpc");
+
+    elStage.replaceChild(decodedImg, elImage);
+    elImage = decodedImg;
+    elImage.classList.remove("is-empty");
+
+    fitToViewport(false);
+    updatePixelRendering(true);
+    updateMetaBar(file.name);
+    hideStatus();
+    setLoadingIndicator(false);
   } catch (err) {
     if (mySeq !== state.loadSeq) return;
     state.requestedUri = "";
@@ -896,7 +625,6 @@ window.addEventListener("unhandledrejection", (ev) => {
   showStatus("Viewer promise error", diag.lastError, true, false);
 });
 
-// Fire resources/read immediately on tool-input (0ms delay)
 app.ontoolinput = handleIncomingPayload;
 app.ontoolresult = handleIncomingPayload;
 app.onhostcontextchanged = (ctx) => {
@@ -958,7 +686,6 @@ function endDrag(e: PointerEvent) {
 elViewport.addEventListener("pointerup", endDrag);
 elViewport.addEventListener("pointercancel", endDrag);
 
-// Double-click toggles Fit <-> 100% (or 200% if already near 100%)
 elViewport.addEventListener("dblclick", (e) => {
   if (!state.naturalWidth) return;
   if (state.isFit) {
@@ -969,9 +696,7 @@ elViewport.addEventListener("dblclick", (e) => {
   }
 });
 
-// Toolbar & tab-strip buttons
-elBtnAb.addEventListener("click", () => toggleAbImage());
-elBtnLock.addEventListener("click", () => toggleLockView());
+// Toolbar buttons
 elBtnZoomIn.addEventListener("click", () => zoomByFactor(1.25));
 elBtnZoomOut.addEventListener("click", () => zoomByFactor(0.8));
 elBtnFit.addEventListener("click", () => fitToViewport(true));
@@ -999,25 +724,7 @@ window.addEventListener("keydown", (e) => {
   if (e.metaKey || e.altKey) return;
 
   const key = e.key;
-  if (key === "q" || key === "Q") {
-    if (sessionTabs.length >= 2) {
-      e.preventDefault();
-      toggleAbImage();
-    }
-  } else if (key === "l" || key === "L") {
-    e.preventDefault();
-    toggleLockView();
-  } else if (key === "[" || key === "PageUp") {
-    if (sessionTabs.length >= 2) {
-      e.preventDefault();
-      switchRelativeTab(-1);
-    }
-  } else if (key === "]" || key === "PageDown") {
-    if (sessionTabs.length >= 2) {
-      e.preventDefault();
-      switchRelativeTab(1);
-    }
-  } else if (key === "+" || key === "=") {
+  if (key === "+" || key === "=") {
     e.preventDefault();
     zoomByFactor(1.25);
   } else if (key === "-" || key === "_") {
@@ -1049,14 +756,6 @@ window.addEventListener("keydown", (e) => {
     key === "ArrowDown"
   ) {
     e.preventDefault();
-    if (
-      state.isFit &&
-      sessionTabs.length >= 2 &&
-      (key === "ArrowLeft" || key === "ArrowRight")
-    ) {
-      switchRelativeTab(key === "ArrowLeft" ? -1 : 1);
-      return;
-    }
     const step = e.shiftKey ? 120 : 40;
     if (key === "ArrowLeft") state.tx += step;
     if (key === "ArrowRight") state.tx -= step;
@@ -1067,7 +766,6 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-// Keep viewport metrics cached and re-fit smoothly on resize when in Fit mode
 const resizeObserver = new ResizeObserver(() => {
   updateViewportMetrics();
   if (state.isFit && state.naturalWidth) {
@@ -1078,7 +776,6 @@ resizeObserver.observe(elViewport);
 window.addEventListener("resize", updateViewportMetrics);
 updateViewportMetrics();
 
-// Connect to Antigravity host
 async function init() {
   diag.phase = "connecting";
 
