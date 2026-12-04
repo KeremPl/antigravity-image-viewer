@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Image Zoom Viewer</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body data-bg="checker">
+  <div class="app-shell">
+    <header class="toolbar" role="toolbar" aria-label="Image viewer controls">
+      <div class="toolbar-group toolbar-meta">
+        <span id="file-name" class="file-name" title="">Loading…</span>
+        <span id="file-info" class="file-info"></span>
+      </div>
+
+      <div class="toolbar-group toolbar-zoom">
+        <button id="btn-zoom-out" class="btn icon-btn" type="button" title="Zoom out (-)">−</button>
+        <button id="btn-zoom-level" class="btn zoom-readout" type="button" title="Toggle Fit / 100% (0 / 1)">100%</button>
+        <button id="btn-zoom-in" class="btn icon-btn" type="button" title="Zoom in (+)">+</button>
+        <span class="sep" aria-hidden="true"></span>
+        <button id="btn-fit" class="btn text-btn" type="button" title="Fit to view (F or 0)">Fit</button>
+        <button id="btn-actual" class="btn text-btn" type="button" title="Actual size 1:1 (1)">1:1</button>
+      </div>
+
+      <div class="toolbar-group toolbar-tools">
+        <button id="btn-rotate" class="btn icon-btn" type="button" title="Rotate 90° (R)">↻</button>
+        <button id="btn-flip" class="btn icon-btn" type="button" title="Flip horizontal (H)">⇄</button>
+        <button id="btn-pixel" class="btn text-btn" type="button" title="Toggle crisp pixels (P)">Px</button>
+        <button id="btn-bg" class="btn text-btn" type="button" title="Cycle background: Checker / Dark / Light (B)">BG</button>
+        <button id="btn-reset" class="btn text-btn" type="button" title="Reset view (0)">Reset</button>
+      </div>
+    </header>
+
+    <main id="viewport" class="viewport" tabindex="0" aria-label="Image canvas">
+      <div id="stage" class="stage">
+        <img id="image" class="viewer-image" alt="" draggable="false" />
+      </div>
+
+      <div id="status-overlay" class="status-overlay">
+        <div class="status-card">
+          <div id="status-spinner" class="spinner"></div>
+          <div id="status-text" class="status-text">Loading image…</div>
+          <div id="status-sub" class="status-sub"></div>
+        </div>
+      </div>
+
+      <div id="hud" class="hud" aria-live="polite"></div>
+    </main>
+  </div>
+  <script type="module">/*__INLINE_JS__*/</script>
+</body>
+</html>

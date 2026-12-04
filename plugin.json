@@ -1,0 +1,7 @@
+{
+  "name": "image-zoom-viewer",
+  "displayName": "Image Zoom Viewer",
+  "version": "1.0.0",
+  "description": "Custom Antigravity side-panel image viewer with smooth zoom, pan, 1:1 pixel inspection, rotation, and transparency background toggle.",
+  "logo": "assets/logo.svg"
+}
