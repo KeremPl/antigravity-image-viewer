@@ -14,7 +14,7 @@ async function main() {
   const uiBundle = await build({
     entryPoints: [resolve(rootDir, "src/ui/main.ts")],
     bundle: true,
-    format: "esm",
+    format: "iife",
     target: ["es2022"],
     minify: true,
     write: false,

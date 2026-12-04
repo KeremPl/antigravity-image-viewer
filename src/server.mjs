@@ -39,18 +39,20 @@ registerAppTool(
     title: "Image Zoom Viewer",
     description:
       "Displays an image file in an interactive zoom and pan side-panel viewer.",
-    inputSchema: z.object({
-      file: z
-        .object({
-          name: z.string(),
-          resourceUri: z.string(),
-        })
-        .optional(),
-    }),
+    inputSchema: z
+      .object({
+        file: z
+          .object({
+            name: z.string(),
+            resourceUri: z.string(),
+          })
+          .passthrough()
+          .optional(),
+      })
+      .passthrough(),
     _meta: {
       ui: {
         resourceUri: VIEWER_RESOURCE_URI,
-        visibility: ["app"],
       },
       "com.google.antigravity/ui": {
         entrypoints: [
@@ -74,7 +76,7 @@ registerAppTool(
             : "Image Zoom Viewer ready.",
         },
       ],
-      structuredContent: file ? { file } : {},
+      structuredContent: args && typeof args === "object" ? args : {},
     };
   },
 );

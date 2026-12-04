@@ -289,18 +289,106 @@ function updateMetaBar(name: string) {
   elFileInfo.textContent = parts.join(" · ");
 }
 
-function extractFileArg(obj: unknown): FileDescriptor | null {
-  if (!obj || typeof obj !== "object") return null;
+const diag = {
+  phase: "boot",
+  events: [] as string[],
+  lastError: "",
+};
+
+function findFileDeep(obj: unknown, depth = 0): FileDescriptor | null {
+  if (!obj || typeof obj !== "object" || depth > 5) return null;
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const found = findFileDeep(item, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+
   const rec = obj as Record<string, unknown>;
-  const file = rec.file as Record<string, unknown> | undefined;
-  if (
-    file &&
-    typeof file.name === "string" &&
-    typeof file.resourceUri === "string"
-  ) {
-    return { name: file.name, resourceUri: file.resourceUri };
+  const uri =
+    typeof rec.resourceUri === "string"
+      ? rec.resourceUri
+      : typeof rec.uri === "string" && rec.uri.startsWith("antigravity-file://")
+        ? rec.uri
+        : "";
+  if (uri) {
+    const inferredName =
+      typeof rec.name === "string" && rec.name
+        ? rec.name
+        : decodeURIComponent(uri.split("/").pop() || "image");
+    return { name: inferredName, resourceUri: uri };
+  }
+
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === "object") {
+      const found = findFileDeep(val, depth + 1);
+      if (found) return found;
+    }
   }
   return null;
+}
+
+window.addEventListener("error", (ev) => {
+  diag.lastError = ev.message || String(ev.error || "Unknown script error");
+  showStatus("Viewer script error", diag.lastError, true, false);
+});
+
+window.addEventListener("unhandledrejection", (ev) => {
+  const reason = ev.reason;
+  diag.lastError = reason instanceof Error ? reason.message : String(reason);
+  showStatus("Viewer promise error", diag.lastError, true, false);
+});
+
+// Observe raw host messages in case a notification bypasses or fails SDK parsing
+window.addEventListener("message", (ev) => {
+  const data = ev.data;
+  if (!data || typeof data !== "object") return;
+  const method = typeof (data as Record<string, unknown>).method === "string"
+    ? String((data as Record<string, unknown>).method)
+    : typeof (data as Record<string, unknown>).id !== "undefined"
+      ? `resp#${String((data as Record<string, unknown>).id)}`
+      : "msg";
+  if (diag.events.length < 20) {
+    diag.events.push(method);
+  }
+  const found = findFileDeep((data as Record<string, unknown>).params ?? (data as Record<string, unknown>).result);
+  if (found && !state.loadedUri) {
+    void loadImageFile(found);
+  }
+});
+
+function rawReadResource(uri: string): Promise<{ contents?: Array<{ blob?: string; text?: string; mimeType?: string }> }> {
+  return new Promise((resolveReq, rejectReq) => {
+    const reqId = `izv-read-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const timer = window.setTimeout(() => {
+      window.removeEventListener("message", onResp);
+      rejectReq(new Error("Timed out waiting for resources/read response."));
+    }, 15000);
+
+    function onResp(ev: MessageEvent) {
+      const d = ev.data;
+      if (!d || typeof d !== "object" || d.id !== reqId) return;
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onResp);
+      if (d.error) {
+        rejectReq(new Error(d.error.message || JSON.stringify(d.error)));
+      } else {
+        resolveReq(d.result || {});
+      }
+    }
+
+    window.addEventListener("message", onResp);
+    window.parent.postMessage(
+      {
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "resources/read",
+        params: { uri },
+      },
+      "*",
+    );
+  });
 }
 
 const app = new App(
@@ -312,11 +400,14 @@ const app = new App(
 async function loadImageFile(file: FileDescriptor) {
   if (!state.connected) {
     state.pendingFile = file;
+    diag.phase = `queued:${file.name}`;
+    showStatus(`Waiting for host handshake (${file.name})…`, "", false, true);
     return;
   }
   if (state.loadedUri === file.resourceUri) return;
   state.loadedUri = file.resourceUri;
   state.pendingFile = null;
+  diag.phase = `reading:${file.name}`;
 
   elFileName.textContent = file.name;
   elFileName.title = file.name;
@@ -324,12 +415,20 @@ async function loadImageFile(file: FileDescriptor) {
   showStatus(`Loading ${file.name}…`, "", false, true);
 
   try {
-    const res = await app.readServerResource({ uri: file.resourceUri });
+    let res: { contents?: Array<{ blob?: string; text?: string; mimeType?: string }> };
+    try {
+      res = (await app.readServerResource({ uri: file.resourceUri })) as typeof res;
+    } catch (sdkErr) {
+      diag.lastError = `sdk-read: ${sdkErr instanceof Error ? sdkErr.message : String(sdkErr)}`;
+      res = await rawReadResource(file.resourceUri);
+    }
+
     const item = res?.contents?.[0];
     if (!item) {
       throw new Error("Host returned empty resource content.");
     }
 
+    diag.phase = `decoding:${file.name}`;
     const mime = inferMimeType(file.name, item.mimeType);
     let blob: Blob;
 
@@ -362,6 +461,7 @@ async function loadImageFile(file: FileDescriptor) {
     state.naturalHeight = elImage.naturalHeight || elImage.height || 512;
     state.rotation = 0;
     state.flipX = false;
+    diag.phase = "ready";
 
     updateMetaBar(file.name);
     hideStatus();
@@ -370,6 +470,7 @@ async function loadImageFile(file: FileDescriptor) {
   } catch (err) {
     state.loadedUri = "";
     const msg = err instanceof Error ? err.message : String(err);
+    diag.lastError = msg;
     showStatus(
       "Could not load image",
       `${msg} (Note: Antigravity custom file viewers have a 10 MiB resource read limit.)`,
@@ -381,14 +482,16 @@ async function loadImageFile(file: FileDescriptor) {
 
 // Register handlers BEFORE connect()
 app.ontoolinput = (params) => {
-  const file = extractFileArg(params?.arguments);
+  diag.events.push("sdk:toolinput");
+  const file = findFileDeep(params);
   if (file) {
     void loadImageFile(file);
   }
 };
 
 app.ontoolresult = (result) => {
-  const file = extractFileArg(result?.structuredContent);
+  diag.events.push("sdk:toolresult");
+  const file = findFileDeep(result);
   if (file) {
     void loadImageFile(file);
   }
@@ -546,9 +649,23 @@ resizeObserver.observe(elViewport);
 
 // Connect to Antigravity host
 async function init() {
+  diag.phase = "connecting";
+  showStatus("Connecting to Antigravity…", "", false, true);
+
+  window.setTimeout(() => {
+    if (diag.phase !== "ready" && !elOverlay.classList.contains("hidden")) {
+      const ctxKeys = Object.keys((app.getHostContext() as Record<string, unknown>) || {});
+      elStatusSub.textContent =
+        `phase=${diag.phase} | connected=${state.connected} | events=[${diag.events.join(", ")}] | ctx=[${ctxKeys.join(", ")}]` +
+        (diag.lastError ? ` | err=${diag.lastError}` : "");
+    }
+  }, 2200);
+
   try {
     await app.connect();
     state.connected = true;
+    diag.phase = "connected";
+    showStatus("Waiting for file…", "", false, true);
 
     const ctx = app.getHostContext();
     if (ctx?.theme) {
@@ -559,11 +676,15 @@ async function init() {
       applyHostStyleVariables(ctx.styles.variables);
     }
 
+    const ctxFile = findFileDeep(ctx);
     if (state.pendingFile) {
       void loadImageFile(state.pendingFile);
+    } else if (ctxFile) {
+      void loadImageFile(ctxFile);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    diag.lastError = msg;
     showStatus("Connection failed", msg, true, false);
   }
 }

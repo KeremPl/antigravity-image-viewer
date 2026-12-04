@@ -36701,12 +36701,11 @@ j(
       file: external_exports.object({
         name: external_exports.string(),
         resourceUri: external_exports.string()
-      }).optional()
-    }),
+      }).passthrough().optional()
+    }).passthrough(),
     _meta: {
       ui: {
-        resourceUri: VIEWER_RESOURCE_URI,
-        visibility: ["app"]
+        resourceUri: VIEWER_RESOURCE_URI
       },
       "com.google.antigravity/ui": {
         entrypoints: [
@@ -36728,7 +36727,7 @@ j(
           text: file2 ? `Opened ${file2.name} in Image Zoom Viewer.` : "Image Zoom Viewer ready."
         }
       ],
-      structuredContent: file2 ? { file: file2 } : {}
+      structuredContent: args && typeof args === "object" ? args : {}
     };
   }
 );
