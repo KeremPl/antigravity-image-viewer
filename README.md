@@ -12,6 +12,8 @@ A native **MCP Apps** custom file viewer plugin for **Google Antigravity App (`v
 - **Rotate 90° & Horizontal Flip** controls.
 - **Background switcher** (`Checkerboard` / `Dark` / `Light`) for checking transparent PNG/WebP/SVG assets.
 - **Theme-aware** — automatically follows Antigravity's light and dark host theme tokens.
+- **Zero-delay lightweight viewer (~20 KB HTML)** — custom minimal MCP Apps JSON-RPC bridge, pre-decoded image caching, and 60/120fps `rAF` pan/zoom.
+- **Built-in instant A/B tab strip & View Lock** — when multiple images are opened in the same viewer frame, a compact tab bar lets you switch in `< 1 ms`, toggle A/B (`Q`), and lock zoom/pan (`L`) to compare variants.
 - **Zero context pollution** — `file` entrypoint tools are hidden from the model by Antigravity.
 
 ## Supported Formats
@@ -50,6 +52,11 @@ Antigravity automatically discovers plugins in `~/.gemini/config/plugins/`. Clic
 | Flip horizontal | `H` |
 | Cycle pixel mode (`Auto` / `Crisp` / `Smooth`) | `P` |
 | Cycle background (`Checker` / `Dark` / `Light`) | `B` |
+| Quick A/B flip (when ≥ 2 images cached in frame) | `Q` |
+| Lock zoom & pan across image switches | `L` |
+| Previous / Next cached image tab | `[` / `]` or `PageUp` / `PageDown` |
+
+> **Tip — Keeping multiple tabs open in Antigravity:** Antigravity opens files in an italic *Preview Tab* by default (the next click replaces it). **Double-click the tab title** in Antigravity's side panel to keep it open as a permanent tab so additional images open beside it.
 
 ## Requirements & Notes
 

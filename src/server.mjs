@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -27,9 +27,22 @@ const IMAGE_EXTENSIONS = [
   ".avif",
 ];
 
+let cachedHtml = "";
+let cachedHtmlMtimeMs = -1;
+
+async function getViewerHtml() {
+  const info = await stat(VIEWER_HTML_PATH);
+  if (cachedHtml && info.mtimeMs === cachedHtmlMtimeMs) {
+    return cachedHtml;
+  }
+  cachedHtml = await readFile(VIEWER_HTML_PATH, "utf-8");
+  cachedHtmlMtimeMs = info.mtimeMs;
+  return cachedHtml;
+}
+
 const server = new McpServer({
   name: "image-zoom-viewer",
-  version: "1.0.0",
+  version: "1.1.0",
 });
 
 registerAppTool(
@@ -95,7 +108,7 @@ registerAppResource(
     },
   },
   async () => {
-    const html = await readFile(VIEWER_HTML_PATH, "utf-8");
+    const html = await getViewerHtml();
     return {
       contents: [
         {
@@ -114,6 +127,8 @@ registerAppResource(
 );
 
 async function main() {
+  // Warm HTML cache on startup so first resources/read is instant
+  await getViewerHtml().catch(() => {});
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

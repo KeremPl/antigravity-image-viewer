@@ -7256,7 +7256,7 @@ var require_dist = __commonJS({
 });
 
 // src/server.mjs
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36687,9 +36687,20 @@ var IMAGE_EXTENSIONS = [
   ".ico",
   ".avif"
 ];
+var cachedHtml = "";
+var cachedHtmlMtimeMs = -1;
+async function getViewerHtml() {
+  const info = await stat(VIEWER_HTML_PATH);
+  if (cachedHtml && info.mtimeMs === cachedHtmlMtimeMs) {
+    return cachedHtml;
+  }
+  cachedHtml = await readFile(VIEWER_HTML_PATH, "utf-8");
+  cachedHtmlMtimeMs = info.mtimeMs;
+  return cachedHtml;
+}
 var server = new McpServer({
   name: "image-zoom-viewer",
-  version: "1.0.0"
+  version: "1.1.0"
 });
 j(
   server,
@@ -36745,7 +36756,7 @@ G(
     }
   },
   async () => {
-    const html = await readFile(VIEWER_HTML_PATH, "utf-8");
+    const html = await getViewerHtml();
     return {
       contents: [
         {
@@ -36763,6 +36774,8 @@ G(
   }
 );
 async function main() {
+  await getViewerHtml().catch(() => {
+  });
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

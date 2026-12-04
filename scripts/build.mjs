@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
+import { build, transform } from "esbuild";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
@@ -22,7 +22,11 @@ async function main() {
   });
 
   const jsCode = uiBundle.outputFiles[0].text;
-  const cssCode = await readFile(resolve(rootDir, "src/ui/styles.css"), "utf-8");
+  const rawCss = await readFile(resolve(rootDir, "src/ui/styles.css"), "utf-8");
+  const { code: cssCode } = await transform(rawCss, {
+    loader: "css",
+    minify: true,
+  });
   const htmlTemplate = await readFile(
     resolve(rootDir, "src/ui/index.html"),
     "utf-8",

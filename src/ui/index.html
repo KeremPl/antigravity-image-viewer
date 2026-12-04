@@ -10,8 +10,9 @@
   <div class="app-shell">
     <header class="toolbar" role="toolbar" aria-label="Image viewer controls">
       <div class="toolbar-group toolbar-meta">
-        <span id="file-name" class="file-name" title="">Loading…</span>
+        <span id="file-name" class="file-name" title=""></span>
         <span id="file-info" class="file-info"></span>
+        <span id="loading-indicator" class="loading-indicator hidden" aria-hidden="true"></span>
       </div>
 
       <div class="toolbar-group toolbar-zoom">
@@ -32,15 +33,23 @@
       </div>
     </header>
 
+    <div id="tab-strip" class="tab-strip hidden" role="tablist" aria-label="Opened images">
+      <div id="tab-list" class="tab-list"></div>
+      <div class="tab-actions">
+        <button id="btn-ab" class="btn text-btn tab-action-btn" type="button" title="Quick A/B toggle with last image (Q)">A/B</button>
+        <button id="btn-lock" class="btn text-btn tab-action-btn" type="button" title="Lock zoom & pan across image switches (L)">Lock</button>
+      </div>
+    </div>
+
     <main id="viewport" class="viewport" tabindex="0" aria-label="Image canvas">
       <div id="stage" class="stage">
-        <img id="image" class="viewer-image" alt="" draggable="false" />
+        <img id="image" class="viewer-image is-empty" alt="" draggable="false" />
       </div>
 
-      <div id="status-overlay" class="status-overlay">
+      <div id="status-overlay" class="status-overlay hidden">
         <div class="status-card">
-          <div id="status-spinner" class="spinner"></div>
-          <div id="status-text" class="status-text">Loading image…</div>
+          <div id="status-spinner" class="spinner hidden"></div>
+          <div id="status-text" class="status-text"></div>
           <div id="status-sub" class="status-sub"></div>
         </div>
       </div>
