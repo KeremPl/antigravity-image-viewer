@@ -229,7 +229,13 @@ async function getQuickPlaces() {
   return out;
 }
 
-async function buildGalleryPayload({ path: rawPath, paths: rawPaths, activeIndex, mode }) {
+async function buildGalleryPayload({
+  path: rawPath,
+  paths: rawPaths,
+  activeIndex,
+  compareIndex,
+  mode,
+}) {
   const quickPlaces = await getQuickPlaces();
 
   // Mode 1: Explicit list of image paths (e.g. compare 2-10 specific files across folders)
@@ -260,6 +266,17 @@ async function buildGalleryPayload({ path: rawPath, paths: rawPaths, activeIndex
       typeof activeIndex === "number" && activeIndex >= 0 && activeIndex < items.length
         ? activeIndex
         : 0;
+    const cmpIdx =
+      typeof compareIndex === "number" &&
+      compareIndex >= 0 &&
+      compareIndex < items.length &&
+      compareIndex !== idx
+        ? compareIndex
+        : items.length > 1
+          ? idx === 0
+            ? 1
+            : 0
+          : -1;
     return {
       ok: true,
       directory: commonDir,
@@ -267,7 +284,7 @@ async function buildGalleryPayload({ path: rawPath, paths: rawPaths, activeIndex
       subdirs: [],
       items,
       activeIndex: idx,
-      compareIndex: items.length > 1 ? (idx === 0 ? 1 : 0) : -1,
+      compareIndex: cmpIdx,
       mode: mode || (items.length === 2 ? "side" : "single"),
       quickPlaces: await getQuickPlaces(),
       isCustomSet: true,
@@ -365,6 +382,18 @@ async function buildGalleryPayload({ path: rawPath, paths: rawPaths, activeIndex
     idx = -1;
   }
 
+  const cmpIdx =
+    typeof compareIndex === "number" &&
+    compareIndex >= 0 &&
+    compareIndex < items.length &&
+    compareIndex !== idx
+      ? compareIndex
+      : items.length > 1
+        ? idx === 0
+          ? 1
+          : 0
+        : -1;
+
   const parentDir = dirname(dirPath);
   return {
     ok: true,
@@ -374,7 +403,7 @@ async function buildGalleryPayload({ path: rawPath, paths: rawPaths, activeIndex
     items,
     totalImages: imageNames.length,
     activeIndex: idx,
-    compareIndex: items.length > 1 ? (idx === 0 ? 1 : 0) : -1,
+    compareIndex: cmpIdx,
     mode: mode || "single",
     quickPlaces: await getQuickPlaces(),
   };
@@ -395,7 +424,7 @@ async function getHtmlCached(filePath) {
 
 const server = new McpServer({
   name: "image-zoom-viewer",
-  version: "1.2.0",
+  version: "1.3.0",
 });
 
 // Tool 1: Native single-click file viewer replacement
@@ -455,26 +484,32 @@ registerAppTool(
   {
     title: "Image Gallery",
     description:
-      "Opens the persistent Image Gallery & Compare side panel for instant 0ms folder browsing, A/B blink toggle, side-by-side synced zoom, and split-slider comparison. Pass a folder path, a single image path (loads its folder), or an array of image paths to compare.",
+      "Opens or updates the persistent 0ms Image Gallery & Compare side panel. Proactively use whenever presenting 2+ images, before/after edits, comparisons, renders, or folder reviews. Curate `paths` to only the images relevant to the user's intent (or pass `path` to browse a whole folder), pick `mode` (`split` for before/after edits, `side` for 2-image comparison, `single` for 3+ browsing), and set `activeIndex`/`compareIndex` to pair A and B.",
     inputSchema: z.object({
       path: z
         .string()
         .optional()
-        .describe("Optional directory path or single image path (opens its folder)."),
+        .describe("Directory path or single image path (loads its folder and focuses that image)."),
       paths: z
         .array(z.string())
         .optional()
-        .describe("Optional explicit list of image paths to compare."),
+        .describe("Curated ordered list of specific image paths matching the user's intent."),
       activeIndex: z
         .number()
         .int()
         .min(0)
         .optional()
-        .describe("Optional initial image index."),
+        .describe("Initial Image A index (defaults to 0)."),
+      compareIndex: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Initial Image B index for A/B, side-by-side, or split comparison."),
       mode: z
         .enum(["single", "side", "split"])
         .optional()
-        .describe("Initial view mode: single, side (side-by-side), or split (curtain slider)."),
+        .describe("View mode: 'split' (curtain slider for before/after), 'side' (side-by-side synced zoom), or 'single' (0ms folder/set browsing)."),
     }),
     _meta: {
       ui: {

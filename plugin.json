@@ -1,13 +1,18 @@
 {
   "name": "image-zoom-viewer",
   "displayName": "Image Zoom Viewer",
-  "version": "1.2.0",
-  "description": "Native Antigravity image zoom viewer (file entrypoint) plus a persistent 0ms Image Gallery & Compare side panel (aux_pane) with A/B blink, side-by-side synced zoom, and split-slider comparison.",
+  "version": "1.3.0",
+  "description": "Native Antigravity image zoom viewer (file entrypoint) plus an auto-triggered 0ms Image Gallery & Compare side panel (aux_pane) with A/B blink, side-by-side synced zoom, and split-slider comparison.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Kerem Pulcu",
     "url": "https://github.com/KeremPl"
   },
   "homepage": "https://github.com/KeremPl/antigravity-image-viewer",
-  "repository": "https://github.com/KeremPl/antigravity-image-viewer"
+  "repository": "https://github.com/KeremPl/antigravity-image-viewer",
+  "suggestedPrompts": [
+    "Compare the last two generated image variants side by side",
+    "Open the renders folder in Image Gallery so I can browse them",
+    "Show before and after edits with the split slider"
+  ]
 }

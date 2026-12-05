@@ -13,6 +13,7 @@ A native **MCP Apps** plugin for **Google Antigravity App (`v2.34.0+`)** that sh
   - **A/B Blink (`Q`)** — instant 0ms flip between Image A and Image B with locked zoom/pan.
   - **Side-by-Side (`S`)** — synchronized zoom & pan across two images simultaneously (even across different resolutions).
   - **Split Slider (`C`)** — draggable vertical curtain wipe overlaying A and B with synced zoom/pan.
+- **Smart auto-trigger rule (`rules/AGENTS.md`)** — automatically opens Image Gallery when the agent presents 2+ images, comparisons, before/after edits, or folder reviews, curating only relevant images in the right order and picking the best mode (`split` for before/after, `side` for 2-image compare, `single` for 3+ browsing) with A/B paired automatically.
 - **Theme-aware** — follows Antigravity's light/dark theme variables automatically.
 
 ## Supported Formats
