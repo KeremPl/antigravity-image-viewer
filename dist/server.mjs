@@ -36712,6 +36712,7 @@ var naturalSort = new Intl.Collator(void 0, {
   sensitivity: "base"
 });
 var SERVER_TOKEN = randomBytes(24).toString("hex");
+var SESSION_ID = randomBytes(8).toString("hex");
 var idToPath = /* @__PURE__ */ new Map();
 var pathToId = /* @__PURE__ */ new Map();
 var recentDirs = [];
@@ -36897,6 +36898,7 @@ async function buildGalleryPayload({
     const cmpIdx2 = typeof compareIndex === "number" && compareIndex >= 0 && compareIndex < items2.length && compareIndex !== idx2 ? compareIndex : items2.length > 1 ? idx2 === 0 ? 1 : 0 : -1;
     return {
       ok: true,
+      sessionId: SESSION_ID,
       directory: commonDir,
       parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
       subdirs: [],
@@ -36912,6 +36914,7 @@ async function buildGalleryPayload({
   if (!targetPath) {
     return {
       ok: true,
+      sessionId: SESSION_ID,
       directory: "",
       parentDir: "",
       subdirs: [],
@@ -36928,6 +36931,7 @@ async function buildGalleryPayload({
   } catch {
     return {
       ok: false,
+      sessionId: SESSION_ID,
       error: `Path not found: ${targetPath}`,
       directory: "",
       parentDir: "",
@@ -36990,6 +36994,7 @@ async function buildGalleryPayload({
   const parentDir = dirname(dirPath);
   return {
     ok: true,
+    sessionId: SESSION_ID,
     directory: dirPath,
     parentDir: parentDir !== dirPath ? parentDir : "",
     subdirs: subdirs.slice(0, 60),
@@ -37014,7 +37019,7 @@ async function getHtmlCached(filePath) {
 }
 var server = new McpServer({
   name: "image-zoom-viewer",
-  version: "1.3.0"
+  version: "1.3.1"
 });
 j(
   server,
@@ -37102,6 +37107,7 @@ j(
       path: external_exports.string().optional(),
       paths: external_exports.array(external_exports.string()).optional(),
       activeIndex: external_exports.number().int().min(0).optional(),
+      compareIndex: external_exports.number().int().min(0).optional(),
       mode: external_exports.enum(["single", "side", "split"]).optional()
     }),
     _meta: {
@@ -37123,9 +37129,10 @@ j(
   "gallery_read_image",
   {
     title: "Read Gallery Image Fallback",
-    description: "Returns a base64-encoded allowlisted gallery image as fallback.",
+    description: "Returns a base64-encoded gallery image as fallback.",
     inputSchema: external_exports.object({
-      id: external_exports.string()
+      id: external_exports.string().optional(),
+      path: external_exports.string().optional()
     }),
     _meta: {
       ui: {
@@ -37133,12 +37140,25 @@ j(
       }
     }
   },
-  async ({ id }) => {
-    const absPath = idToPath.get(id);
+  async ({ id, path: rawPath }) => {
+    let absPath = id ? idToPath.get(id) : void 0;
+    if (!absPath && rawPath) {
+      const normalized = normalizeUserPath(rawPath);
+      if (normalized && IMAGE_EXT_SET.has(extname(normalized).toLowerCase())) {
+        try {
+          const check2 = await stat(normalized);
+          if (check2.isFile()) {
+            registerAllowedImagePath(normalized);
+            absPath = normalized;
+          }
+        } catch {
+        }
+      }
+    }
     if (!absPath) {
       return {
         isError: true,
-        content: [{ type: "text", text: "Unknown image ID." }]
+        content: [{ type: "text", text: "Unknown image ID or file not found." }]
       };
     }
     const info = await stat(absPath);
@@ -37153,7 +37173,7 @@ j(
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
-        id,
+        id: id || "",
         mime,
         size: buf.byteLength,
         base64: buf.toString("base64")
@@ -37206,7 +37226,11 @@ async function main() {
       _meta: { ui: galleryUiMeta }
     },
     async () => {
-      const html = await getHtmlCached(GALLERY_HTML_PATH);
+      const rawHtml = await getHtmlCached(GALLERY_HTML_PATH);
+      const html = rawHtml.replace(
+        "</head>",
+        () => `<meta name="izv-session" content="${SESSION_ID}" /></head>`
+      );
       return {
         contents: [
           {

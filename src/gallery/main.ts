@@ -27,6 +27,8 @@ type QuickPlace = {
 type GalleryPayload = {
   ok?: boolean;
   error?: string;
+  sessionId?: string;
+  isCustomSet?: boolean;
   directory?: string;
   parentDir?: string;
   subdirs?: SubdirEntry[];
@@ -36,6 +38,17 @@ type GalleryPayload = {
   mode?: "single" | "side" | "split";
   quickPlaces?: QuickPlace[];
 };
+
+type ToolInputArgs = {
+  path?: string;
+  paths?: string[];
+  activeIndex?: number;
+  compareIndex?: number;
+  mode?: "single" | "side" | "split";
+};
+
+const CURRENT_SESSION_ID =
+  document.querySelector('meta[name="izv-session"]')?.getAttribute("content") || "";
 
 type DecodedEntry = {
   key: string;
@@ -242,12 +255,20 @@ function decodeImageUrl(src: string, alt: string): Promise<HTMLImageElement> {
 }
 
 async function fetchFallbackBlobUrl(item: GalleryItem): Promise<string> {
-  const existing = fallbackUrlMap.get(item.id);
+  const fbKey = item.path || item.id;
+  const existing = fallbackUrlMap.get(fbKey);
   if (existing) return existing;
 
   const res = await app.callServerTool<{
     structuredContent?: { base64?: string; mime?: string };
-  }>("gallery_read_image", { id: item.id }, 15000);
+  }>(
+    "gallery_read_image",
+    {
+      id: item.id,
+      ...(item.path ? { path: item.path } : {}),
+    },
+    15000,
+  );
 
   const sc = res?.structuredContent;
   if (!sc?.base64) {
@@ -258,7 +279,7 @@ async function fetchFallbackBlobUrl(item: GalleryItem): Promise<string> {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-  fallbackUrlMap.set(item.id, blobUrl);
+  fallbackUrlMap.set(fbKey, blobUrl);
   return blobUrl;
 }
 
@@ -275,8 +296,9 @@ function ensureDecoded(item: GalleryItem): Promise<DecodedEntry> {
   if (inflight) return inflight;
 
   const promise = (async () => {
-    let url = fallbackUrlMap.get(item.id) || item.url;
-    let isBlobUrl = Boolean(item.isLocalDrop || fallbackUrlMap.has(item.id));
+    const fbKey = item.path || item.id;
+    let url = fallbackUrlMap.get(fbKey) || item.url;
+    let isBlobUrl = Boolean(item.isLocalDrop || fallbackUrlMap.has(fbKey));
     let img: HTMLImageElement;
 
     try {
@@ -599,7 +621,7 @@ function renderFilmstrip() {
     img.loading = "lazy";
     img.decoding = "async";
     img.alt = item.name;
-    img.src = fallbackUrlMap.get(item.id) || item.url;
+    img.src = fallbackUrlMap.get(item.path || item.id) || item.url;
     img.onerror = () => {
       if (!item.isLocalDrop) {
         void fetchFallbackBlobUrl(item)
@@ -869,7 +891,68 @@ function toggleAbBlink() {
   showHud(`${state.abShowingB ? "B" : "A"} · ${shown?.name || ""}`);
 }
 
-function applyGalleryPayload(payload: GalleryPayload) {
+async function rehydrateStalePayload(payload: GalleryPayload): Promise<boolean> {
+  const rawItems = Array.isArray(payload.items) ? payload.items : [];
+  const savedPaths = rawItems
+    .map((it) => it.path)
+    .filter((p): p is string => typeof p === "string" && p.length > 0);
+
+  const browseArgs: ToolInputArgs = {};
+  if (payload.isCustomSet && savedPaths.length > 0) {
+    browseArgs.paths = savedPaths;
+  } else if (payload.directory) {
+    browseArgs.path = payload.directory;
+  } else if (savedPaths.length > 0) {
+    browseArgs.paths = savedPaths;
+  } else {
+    return false;
+  }
+
+  if (typeof payload.activeIndex === "number" && payload.activeIndex >= 0) {
+    browseArgs.activeIndex = payload.activeIndex;
+  }
+  if (typeof payload.compareIndex === "number" && payload.compareIndex >= 0) {
+    browseArgs.compareIndex = payload.compareIndex;
+  }
+  if (payload.mode) {
+    browseArgs.mode = payload.mode;
+  }
+
+  try {
+    const res = await app.callServerTool<{ structuredContent?: GalleryPayload }>(
+      "gallery_browse",
+      browseArgs as Record<string, unknown>,
+      10000,
+    );
+    if (res?.structuredContent) {
+      applyGalleryPayload(res.structuredContent, false);
+      return true;
+    }
+  } catch {
+    // Fall back to rendering the saved payload (which still has path-based fallback reads)
+  }
+  return false;
+}
+
+function applyGalleryPayload(payload: GalleryPayload, allowRehydrate = true) {
+  // After an Antigravity restart, replayed trajectory payloads carry old ephemeral ports/tokens.
+  // Re-hydrate transparently via the live server so binary streaming & thumbnails work at 0ms again.
+  const hasSavedItems =
+    Boolean(payload.directory) ||
+    (Array.isArray(payload.items) && payload.items.some((it) => Boolean(it.path)));
+  if (
+    allowRehydrate &&
+    state.connected &&
+    CURRENT_SESSION_ID &&
+    payload.sessionId !== CURRENT_SESSION_ID &&
+    hasSavedItems
+  ) {
+    void rehydrateStalePayload(payload).then((ok) => {
+      if (!ok) applyGalleryPayload(payload, false);
+    });
+    return;
+  }
+
   state.directory = payload.directory || "";
   state.parentDir = payload.parentDir || "";
   state.subdirs = Array.isArray(payload.subdirs) ? payload.subdirs : [];
@@ -935,7 +1018,7 @@ async function browsePath(targetPath: string) {
       10000,
     );
     if (res?.structuredContent) {
-      applyGalleryPayload(res.structuredContent);
+      applyGalleryPayload(res.structuredContent, false);
     }
   } catch (err) {
     showHud(err instanceof Error ? err.message : "Could not browse path");
@@ -1276,14 +1359,55 @@ ro.observe(elPaneA);
 ro.observe(elPaneB);
 
 // MCP Host Bridge
+let pendingInputArgs: ToolInputArgs | null = null;
+let inputFallbackTimer = 0;
+let receivedToolResult = false;
+
+function scheduleInputFallback(args: ToolInputArgs) {
+  pendingInputArgs = args;
+  window.clearTimeout(inputFallbackTimer);
+  if (!state.connected) return;
+  inputFallbackTimer = window.setTimeout(() => {
+    if (receivedToolResult || !pendingInputArgs) return;
+    const toLoad = pendingInputArgs;
+    pendingInputArgs = null;
+    if (toLoad.path || (Array.isArray(toLoad.paths) && toLoad.paths.length > 0)) {
+      void app
+        .callServerTool<{ structuredContent?: GalleryPayload }>(
+          "gallery_browse",
+          toLoad as Record<string, unknown>,
+          10000,
+        )
+        .then((res) => {
+          if (!receivedToolResult && res?.structuredContent) {
+            applyGalleryPayload(res.structuredContent, false);
+          }
+        })
+        .catch(() => {});
+    }
+  }, 150);
+}
+
+app.ontoolinput = (params) => {
+  const rec = params as { arguments?: ToolInputArgs } | undefined;
+  const args = rec?.arguments;
+  if (args && typeof args === "object") {
+    receivedToolResult = false;
+    scheduleInputFallback(args);
+  }
+};
+
 app.ontoolresult = (result) => {
   const rec = result as { structuredContent?: GalleryPayload } | undefined;
   const payload = rec?.structuredContent;
   if (!payload) return;
+  receivedToolResult = true;
+  pendingInputArgs = null;
+  window.clearTimeout(inputFallbackTimer);
   if (!state.connected) {
     state.pendingPayload = payload;
   } else {
-    applyGalleryPayload(payload);
+    applyGalleryPayload(payload, true);
   }
 };
 
@@ -1303,7 +1427,9 @@ async function init() {
     if (state.pendingPayload) {
       const p = state.pendingPayload;
       state.pendingPayload = null;
-      applyGalleryPayload(p);
+      applyGalleryPayload(p, true);
+    } else if (pendingInputArgs && !receivedToolResult) {
+      scheduleInputFallback(pendingInputArgs);
     }
   } catch (err) {
     elEmptySub.textContent = err instanceof Error ? err.message : "Failed to connect to host.";

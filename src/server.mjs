@@ -56,6 +56,7 @@ const naturalSort = new Intl.Collator(undefined, {
 
 // Token-authenticated loopback HTTP server for zero-copy binary image streaming (gallery only)
 const SERVER_TOKEN = randomBytes(24).toString("hex");
+const SESSION_ID = randomBytes(8).toString("hex");
 const idToPath = new Map();
 const pathToId = new Map();
 const recentDirs = [];
@@ -279,6 +280,7 @@ async function buildGalleryPayload({
           : -1;
     return {
       ok: true,
+      sessionId: SESSION_ID,
       directory: commonDir,
       parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
       subdirs: [],
@@ -296,6 +298,7 @@ async function buildGalleryPayload({
   if (!targetPath) {
     return {
       ok: true,
+      sessionId: SESSION_ID,
       directory: "",
       parentDir: "",
       subdirs: [],
@@ -313,6 +316,7 @@ async function buildGalleryPayload({
   } catch {
     return {
       ok: false,
+      sessionId: SESSION_ID,
       error: `Path not found: ${targetPath}`,
       directory: "",
       parentDir: "",
@@ -397,6 +401,7 @@ async function buildGalleryPayload({
   const parentDir = dirname(dirPath);
   return {
     ok: true,
+    sessionId: SESSION_ID,
     directory: dirPath,
     parentDir: parentDir !== dirPath ? parentDir : "",
     subdirs: subdirs.slice(0, 60),
@@ -424,7 +429,7 @@ async function getHtmlCached(filePath) {
 
 const server = new McpServer({
   name: "image-zoom-viewer",
-  version: "1.3.0",
+  version: "1.3.1",
 });
 
 // Tool 1: Native single-click file viewer replacement
@@ -541,7 +546,7 @@ registerAppTool(
   },
 );
 
-// Tool 3 (app-only): Interactive folder browsing from inside the Gallery UI
+// Tool 3 (app-only): Interactive folder browsing & stale-session rehydration from inside the Gallery UI
 registerAppTool(
   server,
   "gallery_browse",
@@ -552,6 +557,7 @@ registerAppTool(
       path: z.string().optional(),
       paths: z.array(z.string()).optional(),
       activeIndex: z.number().int().min(0).optional(),
+      compareIndex: z.number().int().min(0).optional(),
       mode: z.enum(["single", "side", "split"]).optional(),
     }),
     _meta: {
@@ -569,15 +575,16 @@ registerAppTool(
   },
 );
 
-// Tool 4 (app-only): Base64 fallback if loopback binary image load is ever blocked
+// Tool 4 (app-only): Base64 fallback if loopback binary image load is ever blocked or server restarted mid-view
 registerAppTool(
   server,
   "gallery_read_image",
   {
     title: "Read Gallery Image Fallback",
-    description: "Returns a base64-encoded allowlisted gallery image as fallback.",
+    description: "Returns a base64-encoded gallery image as fallback.",
     inputSchema: z.object({
-      id: z.string(),
+      id: z.string().optional(),
+      path: z.string().optional(),
     }),
     _meta: {
       ui: {
@@ -585,12 +592,26 @@ registerAppTool(
       },
     },
   },
-  async ({ id }) => {
-    const absPath = idToPath.get(id);
+  async ({ id, path: rawPath }) => {
+    let absPath = id ? idToPath.get(id) : undefined;
+    if (!absPath && rawPath) {
+      const normalized = normalizeUserPath(rawPath);
+      if (normalized && IMAGE_EXT_SET.has(extname(normalized).toLowerCase())) {
+        try {
+          const check = await stat(normalized);
+          if (check.isFile()) {
+            registerAllowedImagePath(normalized);
+            absPath = normalized;
+          }
+        } catch {
+          // File missing on disk
+        }
+      }
+    }
     if (!absPath) {
       return {
         isError: true,
-        content: [{ type: "text", text: "Unknown image ID." }],
+        content: [{ type: "text", text: "Unknown image ID or file not found." }],
       };
     }
     const info = await stat(absPath);
@@ -605,7 +626,7 @@ registerAppTool(
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: {
-        id,
+        id: id || "",
         mime,
         size: buf.byteLength,
         base64: buf.toString("base64"),
@@ -663,7 +684,11 @@ async function main() {
       _meta: { ui: galleryUiMeta },
     },
     async () => {
-      const html = await getHtmlCached(GALLERY_HTML_PATH);
+      const rawHtml = await getHtmlCached(GALLERY_HTML_PATH);
+      const html = rawHtml.replace(
+        "</head>",
+        () => `<meta name="izv-session" content="${SESSION_ID}" /></head>`,
+      );
       return {
         contents: [
           {
