@@ -37249,6 +37249,7 @@ async function buildGalleryPayload({
   if (pairSpecs.length > 0) {
     const pairSlides = [];
     const validPairSpecs = [];
+    const validStandaloneSpecs = [];
     const skipped = [];
     const allResolvedEntries = [];
     for (const ps of pairSpecs) {
@@ -37270,6 +37271,40 @@ async function buildGalleryPayload({
       });
       validPairSpecs.push({ ...ps, a: itemA.path, b: itemB.path });
     }
+    const extraSpecs = specs.length > 0 ? specs : append && baseSnapshot?.isPairDeck && Array.isArray(baseSnapshot.itemSpecs) ? baseSnapshot.itemSpecs : [];
+    for (const sp of extraSpecs) {
+      const itemB = await resolveImageEntry(
+        sp.rawPath,
+        {
+          label: sp.label,
+          group: sp.group,
+          note: sp.note,
+          preferredMode: sp.preferredMode,
+          focusRegion: sp.focusRegion
+        },
+        skipped
+      );
+      if (!itemB) continue;
+      let itemA = null;
+      if (typeof sp.compareWith === "string") {
+        itemA = await resolveImageEntry(sp.compareWith, { label: sp.compareLabel }, skipped);
+      }
+      allResolvedEntries.push(itemB);
+      if (itemA) allResolvedEntries.push(itemA);
+      pairSlides.push({
+        index: pairSlides.length,
+        label: sp.label || "",
+        ...sp.group ? { group: sp.group } : {},
+        ...sp.note ? { note: sp.note } : {},
+        mode: itemA ? sp.preferredMode || "split" : "single",
+        ...sp.overlayStyle ? { overlayStyle: sp.overlayStyle } : {},
+        ...sp.overlayOpacity !== void 0 ? { overlayOpacity: sp.overlayOpacity } : {},
+        ...sp.focusRegion ? { focusRegion: sp.focusRegion } : {},
+        ...itemA ? { a: itemA } : {},
+        b: itemB
+      });
+      validStandaloneSpecs.push({ ...sp, rawPath: itemB.path });
+    }
     applyDisambiguatedNames(allResolvedEntries);
     for (const slide of pairSlides) {
       if (!slide.label) {
@@ -37284,7 +37319,8 @@ async function buildGalleryPayload({
     }));
     const commonDir = pairSlides.length > 0 ? dirname(pairSlides[0].b.path) : "";
     if (commonDir) rememberDir(commonDir);
-    const effectiveMode2 = mode && mode !== "single" ? mode : pairSlides[0]?.mode || (baseSnapshot?.mode && baseSnapshot.mode !== "single" ? baseSnapshot.mode : "split");
+    const firstSlide = pairSlides[0];
+    const effectiveMode2 = mode && mode !== "single" ? mode : firstSlide?.mode || (baseSnapshot?.mode && baseSnapshot.mode !== "single" ? baseSnapshot.mode : firstSlide?.a ? "split" : "single");
     const idx2 = typeof activeIndex === "number" && activeIndex >= 0 && activeIndex < pairSlides.length ? activeIndex : append && baseSnapshot && pairSlides.length > (baseSnapshot.count || 0) ? pairSlides.length - 1 : 0;
     const title2 = typeof rawTitle === "string" && rawTitle.trim() || append && baseSnapshot?.title || inferDefaultTitle(
       pairSlides.map((s) => s.b.path),
@@ -37293,7 +37329,7 @@ async function buildGalleryPayload({
       true
     );
     if (recordHistory && pairSlides.length > 0) {
-      const sig = `pairs:${title2}:${validPairSpecs.map((p) => `${p.a}::${p.b}`).join("|")}`;
+      const sig = `pairs:${title2}:${validPairSpecs.map((p) => `${p.a}::${p.b}`).join("|")}|ext:${validStandaloneSpecs.map((s) => s.rawPath).join("|")}`;
       pushHistorySnapshot({
         id: `h${nextHistoryId++}`,
         signature: sig,
@@ -37303,7 +37339,7 @@ async function buildGalleryPayload({
         isPairDeck: true,
         directory: commonDir,
         pairSpecs: validPairSpecs,
-        itemSpecs: [],
+        itemSpecs: validStandaloneSpecs,
         mode: effectiveMode2,
         overlayStyle,
         overlayOpacity,
@@ -37315,7 +37351,7 @@ async function buildGalleryPayload({
         focusRegion
       });
     }
-    const reviewPaths = pairSlides.flatMap((s) => [s.a.path, s.b.path]);
+    const reviewPaths = pairSlides.flatMap((s) => s.a ? [s.a.path, s.b.path] : [s.b.path]);
     const uiHash2 = await getGalleryUiHash();
     return {
       ok: true,
@@ -37492,7 +37528,20 @@ async function buildGalleryPayload({
       focusRegion: snap.focusRegion
     };
     return buildGalleryPayload(
-      snap.isPairDeck ? { ...commonArgs, pairs: snap.pairSpecs } : snap.isCustomSet ? {
+      snap.isPairDeck ? {
+        ...commonArgs,
+        pairs: snap.pairSpecs,
+        ...snap.itemSpecs?.length ? {
+          items: snap.itemSpecs.map((s) => ({
+            path: s.rawPath,
+            ...s.label ? { label: s.label } : {},
+            ...s.group ? { group: s.group } : {},
+            ...s.note ? { note: s.note } : {},
+            ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
+            ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
+          }))
+        } : {}
+      } : snap.isCustomSet ? {
         ...commonArgs,
         items: snap.itemSpecs.map((s) => ({
           path: s.rawPath,
@@ -37774,7 +37823,7 @@ j(
   "open_image_gallery",
   {
     title: "Image Gallery",
-    description: "Opens or updates the persistent 0ms Image Gallery & Visual Review Cockpit in the side panel. For split/X-Ray/diff/before-after comparisons, prefer passing `pairs` ([{ a, b, label, mode?, overlayStyle?, focusRegion?, note? }]) so each \u2190/\u2192 step automatically presents its exact pre-matched A\u2194B pair (and ROI), or use `items[].compareWith` in mixed sets so each part binds to its matching reference automatically.",
+    description: "Opens or updates the persistent 0ms Image Gallery & Visual Review Cockpit in the side panel. PROACTIVE RULE: Whenever presenting a new version, fix, edit, render, or UI iteration, ALWAYS proactively pre-match comparisons in `pairs` \u2014 (1) Previous vs New (`Before \u2194 After`, mode='split' or 'overlay'/'diff') and (2) Reference/Mockup/Original vs New (`Reference \u2194 Result`, mode='split'/'overlay'/'side') \u2014 without waiting for the user to ask. You can pass BOTH `pairs` (pre-matched A\u2194B slides first) AND standalone `items`/`paths` (extra close-ups, diagnostics, sheets) in the SAME call as one unified hybrid deck.",
     inputSchema: external_exports.object({
       title: external_exports.string().optional().describe("Short title for the header bar (e.g. 'Guard Front & Side Alignment')."),
       pairs: external_exports.array(pairInputSchema).optional().describe("Pre-matched A\u2194B comparison deck. Each entry is one \u2190/\u2192 slide with its exact Reference A, Candidate B, optional mode/X-Ray style, label, note, and per-pair focusRegion."),
@@ -37952,7 +38001,20 @@ j(
       focusRegion: snap.focusRegion
     };
     const payload = await buildGalleryPayload(
-      snap.isPairDeck ? { ...commonArgs, pairs: snap.pairSpecs } : snap.isCustomSet ? {
+      snap.isPairDeck ? {
+        ...commonArgs,
+        pairs: snap.pairSpecs,
+        ...snap.itemSpecs?.length ? {
+          items: snap.itemSpecs.map((s) => ({
+            path: s.rawPath,
+            ...s.label ? { label: s.label } : {},
+            ...s.group ? { group: s.group } : {},
+            ...s.note ? { note: s.note } : {},
+            ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
+            ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
+          }))
+        } : {}
+      } : snap.isCustomSet ? {
         ...commonArgs,
         items: snap.itemSpecs.map((s) => ({
           path: s.rawPath,

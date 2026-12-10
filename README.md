@@ -16,7 +16,7 @@ A native **MCP Apps** plugin for **Google Antigravity App (`v2.34.0+`)** that sh
   - **Synced Multi-Up Grid (`G`)** — inspect 2–9 images (turnarounds or variants) simultaneously with synced zoom & pan (`Auto`, `2×2`, `4-Up`, `3×3`).
   - **Pixel RGB & ΔRGB Eyedropper (`I`)** — live `(x, y)` coordinates, `RGB`/`#HEX`, and A↔B color-cast delta readout.
 - **Purpose-Built Agent Pairing, Navigation & Identity:**
-  - **Agent-Paired Decks (`pairs`)** — AI agents pre-match `[{ a, b, label, mode?, overlayStyle?, focusRegion?, note? }]` so every `←`/`→` step automatically switches to the next exact A↔B Split/X-Ray/Diff pair (even across different references like Front vs Side vs Back) with dual split thumbnails and per-pair ROI focus.
+  - **Agent-Paired & Hybrid Decks (`pairs` + `items`)** — AI agents proactively pre-match `Previous ↔ New` and `Reference ↔ New` in `pairs` (`[{ a, b, label, mode?, overlayStyle?, focusRegion?, note? }]`) and can mix standalone extras (`items`/`paths`) in the same call so paired slides open in Split/X-Ray/Diff/Side while standalone slides switch cleanly to Single.
   - **Auto-Paired Mixed Sets (`items[].compareWith`)** — bind each part to its matching reference index or path while standalone summary sheets stay in `single` mode (`preferredMode: "single"`).
   - **Pin A (`K`)** & **Pair Step (`E`)** — lock Reference A while `←`/`→` cycles B, or step consecutive flat pairs `(0,1) → (2,3)`.
   - **Swap A ↔ B (`X`)** & **Session History (`◀ / ▶`)** to jump back to previous sets.

@@ -1,22 +1,34 @@
-# Image Gallery Auto-Display Rule
+# Image Gallery Auto-Display & Proactive Pairing Rule
 
 When the `image-zoom-viewer_viewer` MCP tool `open_image_gallery` is available, proactively open it in the side panel—without waiting for the user to ask—whenever:
-- You generate, edit, render, download, or find **2 or more images** for the user to inspect, review, or choose from.
-- The user asks to **compare** images (before/after, alignment checks, versions, variants, angles, screenshots).
-- The user wants to **browse or review a folder** of images.
-- A single image exceeds **10 MiB** (the gallery streams locally with no 10 MiB cap).
+- You generate, edit, fix, render, screenshot, download, or find **2 or more images** for the user to inspect, review, or choose from.
+- You produce a **new version, fix, or iteration** of any visual artifact (UI/web screenshot, photo/image edit, AI generation, 3D render, texture, chart, video frame) where a previous version or reference exists.
+- The user asks to **compare** images or **browse/review a folder**, or a single image exceeds **10 MiB**.
 
-Before calling `open_image_gallery`, pair and curate the presentation yourself—never make the user manually right-click or hunt for matching A/B files:
-1. **Pre-match Split / X-Ray / Diff / Before-After pairs (`pairs` or `items[].compareWith`):**
-   - Whenever comparing multiple items against their references (same or different references—e.g. front parts vs `ana.jpg` and side parts vs `ana_sol.jpg`, or `v1` vs `v2` across angles), pass **`pairs: [{ a, b, label, labelA?, labelB?, group?, note?, mode?, overlayStyle?, focusRegion? }]`**. Each `←`/`→` step then switches directly to the next pre-matched A↔B pair (and auto-zooms to its `focusRegion` if provided).
-   - For mixed sets containing both paired comparisons and standalone sheets (e.g. summary panos), pass **`items`** with **`compareWith`** (index or ref path) on comparable items and **`preferredMode: "single"`** on standalone overviews.
-   - For a simple flat list with 1 reference vs N candidates, you can also pass `pinA: true`; for adding to an already open set, pass `append: true`.
-2. **Label clearly (`title` + `label`/`note`):** Give the set a concise `title` and human-readable labels/metrics whenever files share basenames (`on.jpg`, `v02_02.jpg`) or span multiple folders.
-3. **Match `mode` to the task:**
-   - `"split"` for before/after edits, retouches, upscales, or same-frame alignment checks.
-   - `"overlay"` (with `overlayStyle: "anaglyph"` for Red/Cyan alignment or `"alpha"` + `overlayOpacity`) or `"diff"` (`diffGain`) for alignment/overlay checks instead of generating throwaway PIL composite images when only human visual inspection is needed.
-   - `"side"` for comparing 2 variants, versions, or angles side by side.
-   - `"grid"` for inspecting 4 angles (turnarounds) or 2–9 variants simultaneously with synced zoom.
-   - `"single"` for sequential browsing of standalone images or folders (`path`).
+## Proactive Pairing Reflexes (Never Wait to Be Asked!)
 
-For a single ordinary image (`<= 10 MiB`) where no comparison, annotation, or folder context is helpful, a standard clickable `file://` link (handled by the single-click zoom viewer) is sufficient.
+Think ahead about what the user actually needs to verify visually—across **all** visual tasks (UI, image editing, design mockups, 3D renders, diagrams, video frames):
+
+1. **Before ↔ After Reflex (Every Update / Fix / Iteration):**
+   - Whenever you deliver an updated version (`v1 → v2`, `before → after`, fixed screenshot, re-render, retouch) and a prior version exists on disk, **AUTOMATICALLY pair `Previous ↔ New`** in `pairs` (`mode: "split"` or `"overlay"`/`"diff"`) as the **very first slide(s)**—even if the user only said *"apply / fix / update"* and never asked to compare.
+   - When capturing/rendering the updated version, match the previous camera/viewport/framing whenever possible so `split` / `overlay` / `diff` aligns cleanly.
+2. **Reference / Target Reflex (Whenever a Reference Exists):**
+   - Whenever the task has a **main reference, original image, design mockup, or target** (e.g., `ana.jpg`, concept art, original photo, Figma/UI target), **AUTOMATICALLY include pre-matched `Reference ↔ New` pair(s)** (per angle/view if multi-view) in the same `pairs` deck—never wait for the user to say *"compare with the main reference"*.
+3. **Use Unified Hybrid Decks (`pairs` + `items` in ONE call) — Never Dump Flat `single` Lists When Pairs Exist:**
+   - Put all matched comparisons first in **`pairs: [{ a, b, label, labelA?, labelB?, group?, note?, mode?, overlayStyle?, overlayOpacity?, focusRegion? }]`**.
+   - Put any standalone extras (internal diagnostics, single-angle close-ups, overview sheets) in **`items`** (or `paths`) **in the exact same call**—the gallery merges them into one seamless deck (paired slides open in Split/X-Ray/Side/Diff; standalone slides switch cleanly to `single`).
+   - If you edited a specific region (e.g. a button, face, elbow, logo), pass **`focusRegion: { x, y, w, h }`** (normalized `0..1`) on that pair so it opens focused right on the change.
+   - Never force the user to hunt through a flat `mode: "single"` list, manually right-click `Set B`, or ask for the previous version / reference.
+
+## Mode & Presentation Guidelines
+
+- **Label clearly (`title` + `label`/`labelA`/`labelB`/`note`):** Always give a concise `title` and clear labels/metrics (especially when basenames collide like `on.jpg`, `v02_02.jpg`, `screenshot.png`).
+- **Pick the best mode per slide:**
+  - `"split"` — before/after edits, fixes, UI changes, upscales, or same-frame alignment checks.
+  - `"overlay"` (`overlayStyle: "anaglyph"` for Red/Cyan alignment or `"alpha"` + `overlayOpacity`) or `"diff"` (`diffGain`) — alignment/silhouette/pixel-delta checks instead of generating throwaway PIL composite scripts when only human visual inspection is needed.
+  - `"side"` — comparing 2 variants, versions, or different-framing reference vs result side by side.
+  - `"grid"` — inspecting 4 angles (turnarounds) or 2–9 variants simultaneously with synced zoom.
+  - `"single"` — standalone images with no counterpart, or whole-folder browsing (`path`).
+- **Incremental additions:** Pass `append: true` when adding images or pairs to the already open set.
+
+For a single ordinary standalone image (`<= 10 MiB`) with no prior version, reference, or folder context, a clickable `file://` link (single-click zoom viewer) is sufficient.

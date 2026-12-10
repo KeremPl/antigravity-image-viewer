@@ -354,6 +354,9 @@ function resolveActivePair(): {
   if (state.isPairDeck && state.pairSlides.length > 0) {
     const idx = Math.max(0, Math.min(state.activeIndex, state.pairSlides.length - 1));
     const slide = state.pairSlides[idx];
+    if (!slide.a) {
+      return { itemA: slide.b, itemB: undefined, reviewIdx: idx, slide };
+    }
     const itemA = state.pairSwapped ? slide.b : slide.a;
     const itemB = state.pairSwapped ? slide.a : slide.b;
     return { itemA, itemB, reviewIdx: idx, slide };
@@ -558,7 +561,7 @@ function prefetchNeighbors() {
       const idx = ((state.activeIndex + d) % n + n) % n;
       const sl = state.pairSlides[idx];
       if (!sl) continue;
-      if (!decodedCache.has(cacheKeyFor(sl.a))) void ensureDecoded(sl.a).catch(() => {});
+      if (sl.a && !decodedCache.has(cacheKeyFor(sl.a))) void ensureDecoded(sl.a).catch(() => {});
       if (!decodedCache.has(cacheKeyFor(sl.b))) void ensureDecoded(sl.b).catch(() => {});
     }
     return;
@@ -1430,8 +1433,15 @@ function updateBadgesAndMeta(
   const timing = fromCache ? "0 ms" : `${Math.round(loadMs)} ms`;
 
   if (state.isPairDeck && slide) {
-    elMetaActive.textContent = `Pair #${slide.index + 1} ${slide.label} · ${itemLabel(slide.a)} ↔ ${itemLabel(slide.b)} (${timing})`;
-    elMetaActive.title = `Double-click to copy B path (Shift+2×Click = A path)\nA: ${slide.a.path || slide.a.name}\nB: ${slide.b.path || slide.b.name}`;
+    if (slide.a) {
+      elMetaActive.textContent = `Pair #${slide.index + 1} ${slide.label} · ${itemLabel(slide.a)} ↔ ${itemLabel(slide.b)} (${timing})`;
+      elMetaActive.title = `Double-click to copy B path (Shift+2×Click = A path)\nA: ${slide.a.path || slide.a.name}\nB: ${slide.b.path || slide.b.name}`;
+    } else {
+      elMetaActive.textContent = `#${slide.index + 1} ${slide.label} · ${w}×${h}${
+        slide.b.size ? ` · ${formatBytes(slide.b.size)}` : ""
+      } (${timing})`;
+      elMetaActive.title = `Double-click to copy full path\n${slide.b.path || slide.b.name}`;
+    }
   } else {
     elMetaActive.textContent = `#${(reviewIdx >= 0 ? reviewIdx : state.activeIndex) + 1} ${itemLabel(metaItem)} · ${w}×${h}${
       metaItem.size ? ` · ${formatBytes(metaItem.size)}` : ""
@@ -1879,59 +1889,76 @@ function renderFilmstrip() {
       }
 
       const card = document.createElement("div");
-      card.className = "thumb-item is-pair-card";
+      card.className = slide.a ? "thumb-item is-pair-card" : "thumb-item";
       card.dataset.index = String(i);
-      card.title = `Pair #${i + 1}: ${slide.label}\nA: ${itemLabel(slide.a)}\nB: ${itemLabel(slide.b)}${
-        slide.note ? `\n${slide.note}` : ""
-      }`;
-
-      const splitWrap = document.createElement("div");
-      splitWrap.className = "thumb-pair-split";
-
-      const imgA = document.createElement("img");
-      imgA.className = "thumb-pair-half thumb-pair-half-a";
-      imgA.loading = "lazy";
-      imgA.decoding = "async";
-      imgA.alt = itemLabel(slide.a);
-      attachThumbImgFallback(imgA, slide.a);
-
-      const imgB = document.createElement("img");
-      imgB.className = "thumb-pair-half";
-      imgB.loading = "lazy";
-      imgB.decoding = "async";
-      imgB.alt = itemLabel(slide.b);
-      attachThumbImgFallback(imgB, slide.b);
+      card.title = slide.a
+        ? `Pair #${i + 1}: ${slide.label}\nA: ${itemLabel(slide.a)}\nB: ${itemLabel(slide.b)}${
+            slide.note ? `\n${slide.note}` : ""
+          }`
+        : `#${i + 1}: ${slide.label}${slide.note ? `\n${slide.note}` : ""}`;
 
       const idxTag = document.createElement("span");
       idxTag.className = "thumb-idx";
       idxTag.textContent = `#${i + 1}`;
 
-      const modeTag = document.createElement("span");
-      modeTag.className = "thumb-pair-badge";
-      modeTag.textContent =
-        slide.mode === "overlay"
-          ? "X-Ray"
-          : slide.mode === "diff"
-            ? "Diff"
-            : slide.mode === "side"
-              ? "Side"
-              : "A↔B";
-
       const stTag = document.createElement("span");
       stTag.className = "thumb-status hidden";
+
+      if (slide.a) {
+        const splitWrap = document.createElement("div");
+        splitWrap.className = "thumb-pair-split";
+
+        const imgA = document.createElement("img");
+        imgA.className = "thumb-pair-half thumb-pair-half-a";
+        imgA.loading = "lazy";
+        imgA.decoding = "async";
+        imgA.alt = itemLabel(slide.a);
+        attachThumbImgFallback(imgA, slide.a);
+
+        const imgB = document.createElement("img");
+        imgB.className = "thumb-pair-half";
+        imgB.loading = "lazy";
+        imgB.decoding = "async";
+        imgB.alt = itemLabel(slide.b);
+        attachThumbImgFallback(imgB, slide.b);
+
+        const modeTag = document.createElement("span");
+        modeTag.className = "thumb-pair-badge";
+        modeTag.textContent =
+          slide.mode === "overlay"
+            ? "X-Ray"
+            : slide.mode === "diff"
+              ? "Diff"
+              : slide.mode === "side"
+                ? "Side"
+                : "A↔B";
+
+        splitWrap.append(imgA, imgB, idxTag, modeTag, stTag);
+        card.appendChild(splitWrap);
+      } else {
+        const imgWrap = document.createElement("div");
+        imgWrap.className = "thumb-img-wrap";
+        const imgB = document.createElement("img");
+        imgB.className = "thumb-img";
+        imgB.loading = "lazy";
+        imgB.decoding = "async";
+        imgB.alt = slide.label;
+        attachThumbImgFallback(imgB, slide.b);
+        imgWrap.append(imgB, idxTag, stTag);
+        card.appendChild(imgWrap);
+      }
 
       const caption = document.createElement("div");
       caption.className = "thumb-caption";
       caption.textContent = slide.label;
-      caption.title = `Double-click to copy B path\n${slide.b.path || slide.b.name}`;
+      caption.title = `Double-click to copy path\n${slide.b.path || slide.b.name}`;
       caption.addEventListener("dblclick", (e) => {
         e.stopPropagation();
-        void copyItemFullPath(e.shiftKey ? slide.a : slide.b);
+        void copyItemFullPath(e.shiftKey && slide.a ? slide.a : slide.b);
       });
 
       card.addEventListener("click", () => selectPairSlide(i));
-      splitWrap.append(imgA, imgB, idxTag, modeTag, stTag);
-      card.append(splitWrap, caption);
+      card.appendChild(caption);
       elThumbList.appendChild(card);
     }
     updateThumbHighlights();
@@ -2416,12 +2443,15 @@ function selectPairSlide(index: number, forcedMode?: ViewMode) {
   state.activeIndex = index;
   state.abShowingB = false;
 
-  if (forcedMode) {
+  if (!slide.a) {
+    if (isCompareMode()) state.lastCompareMode = state.mode as typeof state.lastCompareMode;
+    state.mode = forcedMode === "grid" ? "grid" : "single";
+  } else if (forcedMode) {
     state.mode = forcedMode;
-  } else if (slide.mode) {
+  } else if (slide.mode && slide.mode !== "single") {
     state.mode = slide.mode;
     state.lastCompareMode = slide.mode;
-  } else if (state.mode === "grid") {
+  } else if (state.mode === "grid" || state.mode === "single") {
     state.mode = state.lastCompareMode;
   }
 
@@ -2649,7 +2679,14 @@ function swapAB() {
 }
 
 function ensureComparePair(): boolean {
-  if (state.isPairDeck && state.pairSlides.length > 0) return true;
+  if (state.isPairDeck && state.pairSlides.length > 0) {
+    const sl = state.pairSlides[Math.max(0, state.activeIndex)];
+    if (!sl?.a) {
+      showHud("Standalone slide — switch to a paired slide to compare");
+      return false;
+    }
+    return true;
+  }
   if (state.items[state.activeIndex]?.pairedRef) return true;
   if (state.items.length < 2) {
     showHud("Need at least 2 images to compare");
@@ -2709,19 +2746,31 @@ function buildBrowseArgsFromCurrentState(recordHistory = false): Record<string, 
     recordHistory,
   };
   if (state.isPairDeck && state.pairSlides.length > 0) {
-    base.pairs = state.pairSlides.map((s) => ({
-      a: s.a.path!,
-      b: s.b.path!,
-      ...(s.label ? { label: s.label } : {}),
-      ...(s.a.label ? { labelA: s.a.label } : {}),
-      ...(s.b.label ? { labelB: s.b.label } : {}),
-      ...(s.group ? { group: s.group } : {}),
-      ...(s.note ? { note: s.note } : {}),
-      ...(s.mode ? { mode: s.mode } : {}),
-      ...(s.overlayStyle ? { overlayStyle: s.overlayStyle } : {}),
-      ...(s.overlayOpacity !== undefined ? { overlayOpacity: s.overlayOpacity } : {}),
-      ...(s.focusRegion ? { focusRegion: s.focusRegion } : {}),
-    }));
+    base.pairs = state.pairSlides
+      .filter((s) => Boolean(s.a?.path && s.b?.path))
+      .map((s) => ({
+        a: s.a!.path!,
+        b: s.b.path!,
+        ...(s.label ? { label: s.label } : {}),
+        ...(s.a?.label ? { labelA: s.a.label } : {}),
+        ...(s.b.label ? { labelB: s.b.label } : {}),
+        ...(s.group ? { group: s.group } : {}),
+        ...(s.note ? { note: s.note } : {}),
+        ...(s.mode && s.mode !== "single" ? { mode: s.mode } : {}),
+        ...(s.overlayStyle ? { overlayStyle: s.overlayStyle } : {}),
+        ...(s.overlayOpacity !== undefined ? { overlayOpacity: s.overlayOpacity } : {}),
+        ...(s.focusRegion ? { focusRegion: s.focusRegion } : {}),
+      }));
+    const extras = state.pairSlides.filter((s) => !s.a && Boolean(s.b?.path));
+    if (extras.length > 0) {
+      base.items = extras.map((s) => ({
+        path: s.b.path!,
+        ...(s.label ? { label: s.label } : {}),
+        ...(s.group ? { group: s.group } : {}),
+        ...(s.note ? { note: s.note } : {}),
+        ...(s.focusRegion ? { focusRegion: s.focusRegion } : {}),
+      }));
+    }
     return base;
   }
   if (state.isCustomSet) {
@@ -2759,18 +2808,28 @@ async function rehydrateStalePayload(payload: GalleryPayload): Promise<boolean> 
     browseArgs.pairs = payload.pairSlides
       .filter((s) => Boolean(s.a?.path && s.b?.path))
       .map((s) => ({
-        a: s.a.path!,
+        a: s.a!.path!,
         b: s.b.path!,
         ...(s.label ? { label: s.label } : {}),
-        ...(s.a.label ? { labelA: s.a.label } : {}),
+        ...(s.a?.label ? { labelA: s.a.label } : {}),
         ...(s.b.label ? { labelB: s.b.label } : {}),
         ...(s.group ? { group: s.group } : {}),
         ...(s.note ? { note: s.note } : {}),
-        ...(s.mode ? { mode: s.mode } : {}),
+        ...(s.mode && s.mode !== "single" ? { mode: s.mode } : {}),
         ...(s.overlayStyle ? { overlayStyle: s.overlayStyle } : {}),
         ...(s.overlayOpacity !== undefined ? { overlayOpacity: s.overlayOpacity } : {}),
         ...(s.focusRegion ? { focusRegion: s.focusRegion } : {}),
       }));
+    const extras = payload.pairSlides.filter((s) => !s.a && Boolean(s.b?.path));
+    if (extras.length > 0) {
+      browseArgs.items = extras.map((s) => ({
+        path: s.b.path!,
+        ...(s.label ? { label: s.label } : {}),
+        ...(s.group ? { group: s.group } : {}),
+        ...(s.note ? { note: s.note } : {}),
+        ...(s.focusRegion ? { focusRegion: s.focusRegion } : {}),
+      }));
+    }
   } else {
     const rawItems = Array.isArray(payload.items) ? payload.items : [];
     const savedItems = rawItems
@@ -2943,7 +3002,7 @@ function applyGalleryPayload(payload: GalleryPayload, allowRehydrate = true) {
     }
   }
   for (const sl of state.pairSlides) {
-    if (sl.a.width && sl.a.height) dimsMap.set(itemKey(sl.a), { w: sl.a.width, h: sl.a.height });
+    if (sl.a?.width && sl.a?.height) dimsMap.set(itemKey(sl.a), { w: sl.a.width, h: sl.a.height });
     if (sl.b.width && sl.b.height) dimsMap.set(itemKey(sl.b), { w: sl.b.width, h: sl.b.height });
   }
 

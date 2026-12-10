@@ -39,11 +39,12 @@ export type PairSlide = {
   label: string;
   group?: string;
   note?: string;
-  mode?: "split" | "side" | "overlay" | "diff";
+  mode?: "single" | "split" | "side" | "overlay" | "diff";
   overlayStyle?: OverlayStyle;
   overlayOpacity?: number;
   focusRegion?: FocusRegion;
-  a: GalleryItem;
+  /** Present on paired slides; omitted on standalone slides inside a hybrid deck */
+  a?: GalleryItem;
   b: GalleryItem;
 };
 
