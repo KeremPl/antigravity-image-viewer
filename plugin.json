@@ -1,8 +1,8 @@
 {
   "name": "image-zoom-viewer",
   "displayName": "Image Zoom Viewer",
-  "version": "1.3.1",
-  "description": "Native Antigravity image zoom viewer (file entrypoint) plus an auto-triggered 0ms Image Gallery & Compare side panel (aux_pane) with A/B blink, side-by-side synced zoom, and split-slider comparison.",
+  "version": "2.1.0",
+  "description": "Native Antigravity image zoom viewer (file entrypoint) plus a 0ms Visual Review & Compare Cockpit (aux_pane) with Agent-Paired Split/X-Ray/Diff decks, auto-paired items, Synced Grid, RGB Eyedropper, and two-way review/annotation feedback to chat.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Kerem Pulcu",
@@ -13,6 +13,6 @@
   "suggestedPrompts": [
     "Compare the last two generated image variants side by side",
     "Open the renders folder in Image Gallery so I can browse them",
-    "Show before and after edits with the split slider"
+    "Show before and after edits with the split slider or X-Ray overlay"
   ]
 }

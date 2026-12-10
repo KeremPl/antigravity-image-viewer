@@ -299,6 +299,45 @@ function updatePixelRendering(force = false) {
   }
 }
 
+function clampPanToViewport(): boolean {
+  const vw = state.viewportWidth || elViewport.clientWidth;
+  const vh = state.viewportHeight || elViewport.clientHeight;
+  const nw = state.naturalWidth;
+  const nh = state.naturalHeight;
+  if (!vw || !vh || !nw || !nh) return false;
+
+  const { w: effW, h: effH } = getEffectiveDimensions();
+  const visW = effW * state.scale;
+  const visH = effH * state.scale;
+  const halfNw = (nw * state.scale) / 2;
+  const halfNh = (nh * state.scale) / 2;
+
+  let centerX = state.tx + halfNw;
+  let centerY = state.ty + halfNh;
+  let canPanX = false;
+  let canPanY = false;
+
+  if (visW <= vw + 0.5) {
+    centerX = vw / 2;
+  } else {
+    canPanX = true;
+    centerX = Math.max(vw - visW / 2, Math.min(visW / 2, centerX));
+  }
+
+  if (visH <= vh + 0.5) {
+    centerY = vh / 2;
+  } else {
+    canPanY = true;
+    centerY = Math.max(vh - visH / 2, Math.min(visH / 2, centerY));
+  }
+
+  state.tx = centerX - halfNw;
+  state.ty = centerY - halfNh;
+  const canPan = canPanX || canPanY;
+  elViewport.classList.toggle("can-pan", canPan);
+  return canPan;
+}
+
 function applyTransformNow() {
   if (state.rafId) {
     window.cancelAnimationFrame(state.rafId);
@@ -308,6 +347,8 @@ function applyTransformNow() {
   const nw = state.naturalWidth;
   const nh = state.naturalHeight;
   if (!nw || !nh) return;
+
+  clampPanToViewport();
 
   if (state.rotation === 0 && !state.flipX) {
     elStage.style.transform = `translate3d(${state.tx}px, ${state.ty}px, 0) scale(${state.scale})`;
@@ -657,6 +698,7 @@ elViewport.addEventListener("pointerdown", (e) => {
   if (!state.naturalWidth) return;
   e.preventDefault();
   elViewport.focus({ preventScroll: true });
+  if (!elViewport.classList.contains("can-pan")) return;
   state.dragging = true;
   state.dragStartX = e.clientX;
   state.dragStartY = e.clientY;
@@ -756,6 +798,7 @@ window.addEventListener("keydown", (e) => {
     key === "ArrowDown"
   ) {
     e.preventDefault();
+    if (!elViewport.classList.contains("can-pan")) return;
     const step = e.shiftKey ? 120 : 40;
     if (key === "ArrowLeft") state.tx += step;
     if (key === "ArrowRight") state.tx -= step;

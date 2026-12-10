@@ -6,6 +6,17 @@ export type HostContext = {
   [key: string]: unknown;
 };
 
+export type ContextTextBlock = {
+  type: "text";
+  text: string;
+  _meta?: {
+    "com.google.antigravity/ui"?: {
+      label?: string;
+    };
+    [key: string]: unknown;
+  };
+};
+
 type PendingRequest = {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -51,6 +62,10 @@ export class LiteMcpApp {
 
   getHostCapabilities(): Record<string, unknown> | undefined {
     return this.hostCapabilities;
+  }
+
+  hasCapability(key: string): boolean {
+    return Boolean(this.hostCapabilities && this.hostCapabilities[key]);
   }
 
   private ensureListener() {
@@ -184,6 +199,31 @@ export class LiteMcpApp {
       "tools/call",
       { name, arguments: args },
       timeoutMs,
+    );
+  }
+
+  sendMessage(text: string): Promise<{ isError?: boolean }> {
+    return this.request<{ isError?: boolean }>(
+      "ui/message",
+      {
+        role: "user",
+        content: [{ type: "text", text }],
+      },
+      10000,
+    );
+  }
+
+  updateModelContext(
+    blocks: ContextTextBlock[],
+    structuredContent?: Record<string, unknown>,
+  ): Promise<unknown> {
+    return this.request(
+      "ui/update-model-context",
+      {
+        content: blocks,
+        ...(structuredContent ? { structuredContent } : {}),
+      },
+      10000,
     );
   }
 }

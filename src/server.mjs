@@ -1,9 +1,10 @@
 import { createReadStream } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { randomBytes } from "node:crypto";
-import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -47,8 +48,14 @@ const MIME_BY_EXT = {
   ".avif": "image/avif",
 };
 
+const GALLERY_MODES = ["single", "side", "split", "overlay", "diff", "grid"];
+const COMPARE_MODES = ["split", "side", "overlay", "diff"];
+const ITEM_MODES = ["single", "side", "split", "overlay", "diff"];
+const OVERLAY_STYLES = ["alpha", "anaglyph", "screen"];
 const MAX_GALLERY_ITEMS = 600;
 const MAX_FALLBACK_BYTES = 12 * 1024 * 1024;
+const MAX_HISTORY_ENTRIES = 16;
+
 const naturalSort = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: "base",
@@ -60,7 +67,11 @@ const SESSION_ID = randomBytes(8).toString("hex");
 const idToPath = new Map();
 const pathToId = new Map();
 const recentDirs = [];
+const reviewsByPath = new Map();
+const historyStack = [];
+let historyCursor = -1;
 let nextImageId = 1;
+let nextHistoryId = 1;
 let localOrigin = "";
 
 function registerAllowedImagePath(absPath) {
@@ -84,6 +95,204 @@ function rememberDir(dirPath) {
   if (idx >= 0) recentDirs.splice(idx, 1);
   recentDirs.unshift(normalized);
   if (recentDirs.length > 8) recentDirs.length = 8;
+}
+
+function pathKey(p) {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
+// Fast zero-dependency image header reader (PNG, JPEG, GIF, BMP, WebP)
+async function readImageDimensions(absPath) {
+  let fh;
+  try {
+    fh = await open(absPath, "r");
+    const buf = Buffer.alloc(65536);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    if (bytesRead < 16) return null;
+
+    if (
+      bytesRead >= 24 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    ) {
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    }
+    if (bytesRead >= 26 && buf[0] === 0x42 && buf[1] === 0x4d) {
+      return {
+        width: Math.abs(buf.readInt32LE(18)),
+        height: Math.abs(buf.readInt32LE(22)),
+      };
+    }
+    if (
+      bytesRead >= 30 &&
+      buf.toString("ascii", 0, 4) === "RIFF" &&
+      buf.toString("ascii", 8, 12) === "WEBP"
+    ) {
+      const chunk = buf.toString("ascii", 12, 16);
+      if (chunk === "VP8X" && bytesRead >= 30) {
+        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        return { width: w, height: h };
+      }
+      if (chunk === "VP8L" && bytesRead >= 25) {
+        const bits = buf.readUInt32LE(21);
+        return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+      }
+      if (chunk === "VP8 " && bytesRead >= 30) {
+        return {
+          width: buf.readUInt16LE(26) & 0x3fff,
+          height: buf.readUInt16LE(28) & 0x3fff,
+        };
+      }
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 9 < bytesRead) {
+        if (buf[offset] !== 0xff) {
+          offset++;
+          continue;
+        }
+        let marker = buf[offset + 1];
+        while (marker === 0xff && offset + 2 < bytesRead) {
+          offset++;
+          marker = buf[offset + 1];
+        }
+        const isSof =
+          (marker >= 0xc0 && marker <= 0xc3) ||
+          (marker >= 0xc5 && marker <= 0xc7) ||
+          (marker >= 0xc9 && marker <= 0xcb) ||
+          (marker >= 0xcd && marker <= 0xcf);
+        if (isSof && offset + 9 < bytesRead) {
+          return {
+            height: buf.readUInt16BE(offset + 5),
+            width: buf.readUInt16BE(offset + 7),
+          };
+        }
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          offset += 2;
+        } else {
+          if (offset + 4 >= bytesRead) break;
+          const segLen = buf.readUInt16BE(offset + 2);
+          if (segLen < 2) break;
+          offset += 2 + segLen;
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+function applyDisambiguatedNames(items) {
+  const byBase = new Map();
+  for (const it of items) {
+    if (!it || !it.name) continue;
+    const key = it.name.toLowerCase();
+    const list = byBase.get(key) || [];
+    list.push(it);
+    byBase.set(key, list);
+  }
+
+  const genericDirs = new Set([
+    "gorseller",
+    "karsilastirma",
+    "kontrol",
+    "images",
+    "img",
+    "renders",
+    "output",
+    "out",
+  ]);
+
+  for (const group of byBase.values()) {
+    if (group.length <= 1) {
+      const only = group[0];
+      only.displayName = only.label || only.name;
+      continue;
+    }
+
+    const partsList = group.map((it) => {
+      if (!it.path) return [];
+      return dirname(it.path)
+        .split(/[\\/]+/)
+        .filter(Boolean)
+        .reverse();
+    });
+
+    for (let i = 0; i < group.length; i++) {
+      const it = group[i];
+      if (it.label) {
+        it.displayName = it.label;
+        continue;
+      }
+      const segs = partsList[i];
+      let chosen = "";
+      for (let d = 0; d < Math.min(segs.length, 4); d++) {
+        const candidate = segs[d];
+        const isGeneric = genericDirs.has(candidate.toLowerCase());
+        const sameAtDepth = partsList.filter(
+          (other) => other[d]?.toLowerCase() === candidate.toLowerCase(),
+        ).length;
+        if (sameAtDepth < group.length && (!isGeneric || d === Math.min(segs.length, 4) - 1)) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (!chosen && segs.length > 0) {
+        chosen = segs.slice(0, 2).reverse().join("/");
+      }
+      it.displayName = chosen ? `${chosen} / ${it.name}` : it.name;
+    }
+  }
+}
+
+function getHistoryMeta() {
+  return {
+    historyIndex: historyCursor,
+    historyCount: historyStack.length,
+    historyList: historyStack.map((h, idx) => ({
+      index: idx,
+      id: h.id,
+      title: h.title,
+      count: h.count,
+      mode: h.mode,
+    })),
+  };
+}
+
+function pushHistorySnapshot(snapshot) {
+  if (historyCursor >= 0 && historyCursor < historyStack.length - 1) {
+    historyStack.splice(historyCursor + 1);
+  }
+  const prev = historyStack[historyStack.length - 1];
+  if (prev && prev.signature === snapshot.signature) {
+    historyStack[historyStack.length - 1] = { ...prev, ...snapshot, id: prev.id };
+    historyCursor = historyStack.length - 1;
+    return;
+  }
+  historyStack.push(snapshot);
+  if (historyStack.length > MAX_HISTORY_ENTRIES) {
+    historyStack.shift();
+  }
+  historyCursor = historyStack.length - 1;
+}
+
+function serializeReviewsForPaths(paths) {
+  const out = {};
+  for (const p of paths) {
+    if (!p) continue;
+    const rev = reviewsByPath.get(pathKey(p));
+    if (rev) out[p] = rev;
+  }
+  return out;
 }
 
 function startLocalImageServer() {
@@ -181,7 +390,6 @@ function normalizeUserPath(raw) {
   if (typeof raw !== "string") return "";
   let s = raw.trim();
   if (!s) return "";
-  // Strip surrounding quotes copied from Windows "Copy as path"
   if (
     (s.startsWith('"') && s.endsWith('"')) ||
     (s.startsWith("'") && s.endsWith("'"))
@@ -220,9 +428,7 @@ async function getQuickPlaces() {
     seen.add(key);
     try {
       const info = await stat(item.path);
-      if (info.isDirectory()) {
-        out.push(item);
-      }
+      if (info.isDirectory()) out.push(item);
     } catch {
       // Skip non-existent quick folder
     }
@@ -230,83 +436,605 @@ async function getQuickPlaces() {
   return out;
 }
 
-async function buildGalleryPayload({
-  path: rawPath,
-  paths: rawPaths,
-  activeIndex,
-  compareIndex,
-  mode,
-}) {
-  const quickPlaces = await getQuickPlaces();
+function sanitizeFocusRegion(fr) {
+  if (!fr || typeof fr !== "object") return undefined;
+  const x = Number(fr.x);
+  const y = Number(fr.y);
+  const w = Number(fr.w);
+  const h = Number(fr.h);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(w) ||
+    !Number.isFinite(h) ||
+    w <= 0 ||
+    h <= 0
+  ) {
+    return undefined;
+  }
+  return {
+    x: Math.max(0, Math.min(1, x)),
+    y: Math.max(0, Math.min(1, y)),
+    w: Math.max(0.01, Math.min(1, w)),
+    h: Math.max(0.01, Math.min(1, h)),
+  };
+}
 
-  // Mode 1: Explicit list of image paths (e.g. compare 2-10 specific files across folders)
+function sanitizeOpacity(v) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+  return Math.max(0, Math.min(1, v));
+}
+
+function sanitizeDiffGain(v) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
+  return Math.max(1, Math.min(8, v));
+}
+
+async function resolveImageEntry(rawPath, extra = {}, skipped = []) {
+  const abs = normalizeUserPath(rawPath);
+  if (!abs) {
+    skipped.push(`${rawPath} (empty path)`);
+    return null;
+  }
+  if (!IMAGE_EXT_SET.has(extname(abs).toLowerCase())) {
+    skipped.push(`${rawPath} (unsupported extension)`);
+    return null;
+  }
+  try {
+    const info = await stat(abs);
+    if (!info.isFile()) {
+      skipped.push(`${rawPath} (not a file)`);
+      return null;
+    }
+    const id = registerAllowedImagePath(abs);
+    const dims = await readImageDimensions(abs);
+    const mtime = Math.trunc(info.mtimeMs);
+    return {
+      id,
+      name: basename(abs),
+      displayName: extra.label || basename(abs),
+      ...(extra.label ? { label: extra.label } : {}),
+      ...(extra.group ? { group: extra.group } : {}),
+      ...(extra.note ? { note: extra.note } : {}),
+      ...(extra.preferredMode ? { preferredMode: extra.preferredMode } : {}),
+      ...(extra.focusRegion ? { focusRegion: extra.focusRegion } : {}),
+      path: abs,
+      url: buildImageUrl(id, mtime),
+      size: info.size,
+      ...(dims ? { width: dims.width, height: dims.height } : {}),
+    };
+  } catch {
+    skipped.push(`${rawPath} (not found)`);
+    return null;
+  }
+}
+
+function normalizeRawSpecs(rawPaths, rawLabels, rawItems) {
+  const specs = [];
+  if (Array.isArray(rawItems) && rawItems.length > 0) {
+    for (const entry of rawItems) {
+      if (!entry || typeof entry.path !== "string") continue;
+      specs.push({
+        rawPath: entry.path,
+        label: typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : undefined,
+        group: typeof entry.group === "string" && entry.group.trim() ? entry.group.trim() : undefined,
+        note: typeof entry.note === "string" && entry.note.trim() ? entry.note.trim() : undefined,
+        compareWith:
+          typeof entry.compareWith === "number" ||
+          (typeof entry.compareWith === "string" && entry.compareWith.trim())
+            ? entry.compareWith
+            : undefined,
+        compareLabel:
+          typeof entry.compareLabel === "string" && entry.compareLabel.trim()
+            ? entry.compareLabel.trim()
+            : undefined,
+        preferredMode:
+          typeof entry.preferredMode === "string" && ITEM_MODES.includes(entry.preferredMode)
+            ? entry.preferredMode
+            : undefined,
+        overlayStyle:
+          typeof entry.overlayStyle === "string" && OVERLAY_STYLES.includes(entry.overlayStyle)
+            ? entry.overlayStyle
+            : undefined,
+        overlayOpacity: sanitizeOpacity(entry.overlayOpacity),
+        focusRegion: sanitizeFocusRegion(entry.focusRegion),
+      });
+    }
+  }
   if (Array.isArray(rawPaths) && rawPaths.length > 0) {
-    const items = [];
-    for (const entry of rawPaths) {
-      const abs = normalizeUserPath(entry);
-      if (!abs) continue;
-      if (!IMAGE_EXT_SET.has(extname(abs).toLowerCase())) continue;
-      try {
-        const info = await stat(abs);
-        if (!info.isFile()) continue;
-        const id = registerAllowedImagePath(abs);
-        items.push({
-          id,
-          name: basename(abs),
-          path: abs,
-          url: buildImageUrl(id, Math.trunc(info.mtimeMs)),
-          size: info.size,
-        });
-      } catch {
-        // Ignore missing path
+    for (let i = 0; i < rawPaths.length; i++) {
+      const p = rawPaths[i];
+      if (typeof p !== "string") continue;
+      const lbl =
+        Array.isArray(rawLabels) && typeof rawLabels[i] === "string" && rawLabels[i].trim()
+          ? rawLabels[i].trim()
+          : undefined;
+      specs.push({ rawPath: p, label: lbl });
+    }
+  }
+  return specs;
+}
+
+function normalizePairSpecs(rawPairs) {
+  if (!Array.isArray(rawPairs) || rawPairs.length === 0) return [];
+  const out = [];
+  for (const p of rawPairs) {
+    if (!p || typeof p.a !== "string" || typeof p.b !== "string") continue;
+    out.push({
+      a: p.a,
+      b: p.b,
+      label: typeof p.label === "string" && p.label.trim() ? p.label.trim() : undefined,
+      labelA: typeof p.labelA === "string" && p.labelA.trim() ? p.labelA.trim() : undefined,
+      labelB: typeof p.labelB === "string" && p.labelB.trim() ? p.labelB.trim() : undefined,
+      group: typeof p.group === "string" && p.group.trim() ? p.group.trim() : undefined,
+      note: typeof p.note === "string" && p.note.trim() ? p.note.trim() : undefined,
+      mode: typeof p.mode === "string" && COMPARE_MODES.includes(p.mode) ? p.mode : undefined,
+      overlayStyle:
+        typeof p.overlayStyle === "string" && OVERLAY_STYLES.includes(p.overlayStyle)
+          ? p.overlayStyle
+          : undefined,
+      overlayOpacity: sanitizeOpacity(p.overlayOpacity),
+      focusRegion: sanitizeFocusRegion(p.focusRegion),
+    });
+  }
+  return out;
+}
+
+function inferDefaultTitle(paths, isCustomSet, directory, isPairDeck = false) {
+  if (!isCustomSet) {
+    return directory ? basename(directory) || directory : "Image Gallery";
+  }
+  if (paths.length === 0) return "Image Gallery";
+  const dirs = new Set(paths.map((p) => dirname(p)).filter(Boolean));
+  const suffix = isPairDeck ? ` (${paths.length} pairs)` : ` (${paths.length})`;
+  if (dirs.size === 1) {
+    const onlyDir = [...dirs][0];
+    return `${basename(onlyDir) || onlyDir}${suffix}`;
+  }
+  const splitDirs = [...dirs].map((d) => d.split(sep).filter(Boolean));
+  const common = [];
+  for (let i = 0; i < splitDirs[0].length; i++) {
+    const seg = splitDirs[0][i];
+    if (splitDirs.every((arr) => arr[i]?.toLowerCase() === seg.toLowerCase())) {
+      common.push(seg);
+    } else {
+      break;
+    }
+  }
+  const rootName = common.length > 0 ? common[common.length - 1] : isPairDeck ? "Comparison Deck" : "Curated Set";
+  return `${rootName}${suffix}`;
+}
+
+async function buildGalleryPayload(
+  {
+    title: rawTitle,
+    path: rawPath,
+    paths: rawPaths,
+    labels: rawLabels,
+    items: rawItems,
+    pairs: rawPairs,
+    activeIndex,
+    compareIndex,
+    mode,
+    overlayStyle: rawOverlayStyle,
+    overlayOpacity: rawOverlayOpacity,
+    diffGain: rawDiffGain,
+    pinA,
+    pairMode,
+    append,
+    focusRegion: rawFocusRegion,
+  },
+  { recordHistory = true } = {},
+) {
+  const quickPlaces = await getQuickPlaces();
+  const focusRegion = sanitizeFocusRegion(rawFocusRegion);
+  const overlayStyle =
+    typeof rawOverlayStyle === "string" && OVERLAY_STYLES.includes(rawOverlayStyle)
+      ? rawOverlayStyle
+      : undefined;
+  const overlayOpacity = sanitizeOpacity(rawOverlayOpacity);
+  const diffGain = sanitizeDiffGain(rawDiffGain);
+
+  let pairSpecs = normalizePairSpecs(rawPairs);
+  let specs = normalizeRawSpecs(rawPaths, rawLabels, rawItems);
+
+  // Append support for both Pair Decks and Curated Sets
+  let baseSnapshot = null;
+  if (append && historyCursor >= 0 && historyStack[historyCursor]) {
+    baseSnapshot = historyStack[historyCursor];
+    if (pairSpecs.length > 0 && baseSnapshot.isPairDeck) {
+      const existing = baseSnapshot.pairSpecs || [];
+      const seen = new Set(
+        existing.map((p) => `${pathKey(normalizeUserPath(p.a))}::${pathKey(normalizeUserPath(p.b))}`),
+      );
+      const merged = [...existing];
+      for (const ps of pairSpecs) {
+        const ka = pathKey(normalizeUserPath(ps.a));
+        const kb = pathKey(normalizeUserPath(ps.b));
+        const k = `${ka}::${kb}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          merged.push(ps);
+        }
+      }
+      pairSpecs = merged;
+    } else if (specs.length > 0 && !baseSnapshot.isPairDeck) {
+      const existingSpecs = baseSnapshot.itemSpecs || [];
+      const seen = new Set(existingSpecs.map((s) => pathKey(normalizeUserPath(s.rawPath))));
+      const merged = [...existingSpecs];
+      for (const s of specs) {
+        const abs = normalizeUserPath(s.rawPath);
+        if (!abs) continue;
+        const k = pathKey(abs);
+        if (!seen.has(k)) {
+          seen.add(k);
+          merged.push(s);
+        }
+      }
+      specs = merged;
+    } else if (rawPath && !baseSnapshot.isPairDeck) {
+      const abs = normalizeUserPath(rawPath);
+      if (abs) {
+        const existingSpecs = baseSnapshot.itemSpecs || [];
+        const seen = new Set(existingSpecs.map((s) => pathKey(normalizeUserPath(s.rawPath))));
+        specs = [...existingSpecs];
+        if (!seen.has(pathKey(abs))) specs.push({ rawPath: abs });
       }
     }
+  }
+
+  // Mode 0: Explicit Agent-Paired Deck (`pairs: [{ a, b, ... }]`)
+  if (pairSpecs.length > 0) {
+    const pairSlides = [];
+    const validPairSpecs = [];
+    const skipped = [];
+    const allResolvedEntries = [];
+
+    for (const ps of pairSpecs) {
+      const itemA = await resolveImageEntry(ps.a, { label: ps.labelA }, skipped);
+      const itemB = await resolveImageEntry(ps.b, { label: ps.labelB, group: ps.group, note: ps.note }, skipped);
+      if (!itemA || !itemB) continue;
+      allResolvedEntries.push(itemA, itemB);
+      pairSlides.push({
+        index: pairSlides.length,
+        label: ps.label || "",
+        ...(ps.group ? { group: ps.group } : {}),
+        ...(ps.note ? { note: ps.note } : {}),
+        ...(ps.mode ? { mode: ps.mode } : {}),
+        ...(ps.overlayStyle ? { overlayStyle: ps.overlayStyle } : {}),
+        ...(ps.overlayOpacity !== undefined ? { overlayOpacity: ps.overlayOpacity } : {}),
+        ...(ps.focusRegion ? { focusRegion: ps.focusRegion } : {}),
+        a: itemA,
+        b: itemB,
+      });
+      validPairSpecs.push({ ...ps, a: itemA.path, b: itemB.path });
+    }
+
+    // Disambiguate colliding basenames across all A/B items
+    applyDisambiguatedNames(allResolvedEntries);
+    for (const slide of pairSlides) {
+      if (!slide.label) {
+        slide.label = slide.b.displayName || slide.b.name;
+      }
+    }
+
+    const bItems = pairSlides.map((s) => ({
+      ...s.b,
+      displayName: s.label || s.b.displayName,
+      ...(s.group ? { group: s.group } : {}),
+      ...(s.note ? { note: s.note } : {}),
+    }));
+    const commonDir = pairSlides.length > 0 ? dirname(pairSlides[0].b.path) : "";
+    if (commonDir) rememberDir(commonDir);
+
+    const effectiveMode =
+      mode && mode !== "single"
+        ? mode
+        : pairSlides[0]?.mode || (baseSnapshot?.mode && baseSnapshot.mode !== "single" ? baseSnapshot.mode : "split");
+
+    const idx =
+      typeof activeIndex === "number" && activeIndex >= 0 && activeIndex < pairSlides.length
+        ? activeIndex
+        : append && baseSnapshot && pairSlides.length > (baseSnapshot.count || 0)
+          ? pairSlides.length - 1
+          : 0;
+
+    const title =
+      (typeof rawTitle === "string" && rawTitle.trim()) ||
+      (append && baseSnapshot?.title) ||
+      inferDefaultTitle(
+        pairSlides.map((s) => s.b.path),
+        true,
+        commonDir,
+        true,
+      );
+
+    if (recordHistory && pairSlides.length > 0) {
+      const sig = `pairs:${title}:${validPairSpecs.map((p) => `${p.a}::${p.b}`).join("|")}`;
+      pushHistorySnapshot({
+        id: `h${nextHistoryId++}`,
+        signature: sig,
+        title,
+        count: pairSlides.length,
+        isCustomSet: true,
+        isPairDeck: true,
+        directory: commonDir,
+        pairSpecs: validPairSpecs,
+        itemSpecs: [],
+        mode: effectiveMode,
+        overlayStyle,
+        overlayOpacity,
+        diffGain,
+        activeIndex: idx,
+        compareIndex: -1,
+        pinA: false,
+        pairMode: false,
+        focusRegion,
+      });
+    }
+
+    const reviewPaths = pairSlides.flatMap((s) => [s.a.path, s.b.path]);
+
+    const uiHash = await getGalleryUiHash();
+    return {
+      ok: true,
+      sessionId: SESSION_ID,
+      uiHash,
+      title,
+      directory: commonDir,
+      parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
+      subdirs: [],
+      items: bItems,
+      pairSlides,
+      isPairDeck: true,
+      skipped,
+      activeIndex: idx,
+      compareIndex: -1,
+      mode: effectiveMode,
+      ...(overlayStyle ? { overlayStyle } : {}),
+      ...(overlayOpacity !== undefined ? { overlayOpacity } : {}),
+      ...(diffGain !== undefined ? { diffGain } : {}),
+      pinA: false,
+      pairMode: false,
+      ...(focusRegion ? { focusRegion } : {}),
+      reviews: serializeReviewsForPaths(reviewPaths),
+      quickPlaces: await getQuickPlaces(),
+      isCustomSet: true,
+      ...getHistoryMeta(),
+    };
+  }
+
+  // Mode 1: Explicit curated list of images (`paths` or `items`, with optional per-item `compareWith`)
+  if (specs.length > 0) {
+    const items = [];
+    const skipped = [];
+    const validSpecs = [];
+    const originalToResolvedIdx = new Map();
+
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i];
+      const entry = await resolveImageEntry(
+        spec.rawPath,
+        {
+          label: spec.label,
+          group: spec.group,
+          note: spec.note,
+          preferredMode: spec.preferredMode,
+          focusRegion: spec.focusRegion,
+        },
+        skipped,
+      );
+      if (!entry) continue;
+      if (spec.overlayStyle) entry.overlayStyle = spec.overlayStyle;
+      if (spec.overlayOpacity !== undefined) entry.overlayOpacity = spec.overlayOpacity;
+      originalToResolvedIdx.set(i, items.length);
+      items.push(entry);
+      validSpecs.push({ ...spec, rawPath: entry.path });
+    }
+
+    // Resolve per-item `compareWith` (index into original specs OR external/internal file path)
+    const externalRefs = [];
+    for (let i = 0; i < items.length; i++) {
+      const spec = validSpecs[i];
+      if (spec.compareWith === undefined) continue;
+      if (typeof spec.compareWith === "number") {
+        const mapped = originalToResolvedIdx.get(spec.compareWith);
+        if (mapped !== undefined && mapped !== i) {
+          items[i].compareWithIndex = mapped;
+        }
+      } else if (typeof spec.compareWith === "string") {
+        const refAbs = normalizeUserPath(spec.compareWith);
+        if (refAbs) {
+          const existingIdx = items.findIndex((it) => pathKey(it.path) === pathKey(refAbs));
+          if (existingIdx >= 0 && existingIdx !== i) {
+            items[i].compareWithIndex = existingIdx;
+          } else {
+            const refEntry = await resolveImageEntry(
+              refAbs,
+              { label: spec.compareLabel },
+              skipped,
+            );
+            if (refEntry) {
+              items[i].pairedRef = refEntry;
+              externalRefs.push(refEntry);
+            }
+          }
+        }
+      }
+    }
+
+    applyDisambiguatedNames([...items, ...externalRefs]);
+
     const commonDir = items.length > 0 ? dirname(items[0].path) : "";
     if (commonDir) rememberDir(commonDir);
-    const idx =
+
+    const hasCompareBindings = items.some(
+      (it) => typeof it.compareWithIndex === "number" || Boolean(it.pairedRef),
+    );
+    const effectiveMode =
+      mode ||
+      baseSnapshot?.mode ||
+      (hasCompareBindings ? "split" : items.length === 2 ? "side" : "single");
+
+    let idx =
       typeof activeIndex === "number" && activeIndex >= 0 && activeIndex < items.length
         ? activeIndex
-        : 0;
-    const cmpIdx =
+        : baseSnapshot && typeof baseSnapshot.activeIndex === "number" && baseSnapshot.activeIndex < items.length
+          ? baseSnapshot.activeIndex
+          : 0;
+
+    // If active item has compareWithIndex or pairedRef, wire A/B cleanly!
+    let cmpIdx =
       typeof compareIndex === "number" &&
       compareIndex >= 0 &&
       compareIndex < items.length &&
       compareIndex !== idx
         ? compareIndex
-        : items.length > 1
-          ? idx === 0
-            ? 1
-            : 0
-          : -1;
+        : -1;
+
+    if (cmpIdx < 0 && items[idx]) {
+      if (typeof items[idx].compareWithIndex === "number") {
+        // Active item is a candidate referencing another item -> put Ref in A, Candidate in B
+        cmpIdx = idx;
+        idx = items[idx].compareWithIndex;
+      } else if (append && baseSnapshot && items.length > (baseSnapshot.count || 0)) {
+        cmpIdx = items.length - 1;
+      } else if (items.length > 1) {
+        cmpIdx = idx === 0 ? 1 : 0;
+      }
+    }
+    if (cmpIdx === idx) {
+      cmpIdx = items.length > 1 ? (idx === 0 ? 1 : 0) : -1;
+    }
+
+    const effectivePinA =
+      typeof pinA === "boolean" ? pinA : Boolean(baseSnapshot?.pinA);
+    const effectivePairMode =
+      typeof pairMode === "boolean" ? pairMode : Boolean(baseSnapshot?.pairMode);
+    const title =
+      (typeof rawTitle === "string" && rawTitle.trim()) ||
+      (append && baseSnapshot?.title) ||
+      inferDefaultTitle(
+        items.map((it) => it.path),
+        true,
+        commonDir,
+      );
+
+    if (recordHistory && items.length > 0) {
+      const sig = `custom:${title}:${validSpecs.map((s) => s.rawPath).join("|")}`;
+      pushHistorySnapshot({
+        id: `h${nextHistoryId++}`,
+        signature: sig,
+        title,
+        count: items.length,
+        isCustomSet: true,
+        isPairDeck: false,
+        directory: commonDir,
+        itemSpecs: validSpecs,
+        pairSpecs: [],
+        mode: effectiveMode,
+        overlayStyle,
+        overlayOpacity,
+        diffGain,
+        activeIndex: idx,
+        compareIndex: cmpIdx,
+        pinA: effectivePinA,
+        pairMode: effectivePairMode,
+        focusRegion,
+      });
+    }
+
+    const uiHash = await getGalleryUiHash();
     return {
       ok: true,
       sessionId: SESSION_ID,
+      uiHash,
+      title,
       directory: commonDir,
       parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
       subdirs: [],
       items,
+      isPairDeck: false,
+      skipped,
       activeIndex: idx,
       compareIndex: cmpIdx,
-      mode: mode || (items.length === 2 ? "side" : "single"),
+      mode: effectiveMode,
+      ...(overlayStyle ? { overlayStyle } : {}),
+      ...(overlayOpacity !== undefined ? { overlayOpacity } : {}),
+      ...(diffGain !== undefined ? { diffGain } : {}),
+      pinA: effectivePinA,
+      pairMode: effectivePairMode,
+      ...(focusRegion ? { focusRegion } : {}),
+      reviews: serializeReviewsForPaths(items.map((it) => it.path)),
       quickPlaces: await getQuickPlaces(),
       isCustomSet: true,
+      ...getHistoryMeta(),
     };
   }
 
-  // Mode 2: Empty open -> open most recent dir if available, else quick-start screen
+  // Mode 2: Empty open (e.g. user clicks "+" -> Image Gallery) -> restore latest set/Pair Deck if available!
+  if (!rawPath && historyCursor >= 0 && historyStack[historyCursor]) {
+    const snap = historyStack[historyCursor];
+    const commonArgs = {
+      title: snap.title,
+      activeIndex: snap.activeIndex,
+      compareIndex: snap.compareIndex >= 0 ? snap.compareIndex : undefined,
+      mode: snap.mode,
+      overlayStyle: snap.overlayStyle,
+      overlayOpacity: snap.overlayOpacity,
+      diffGain: snap.diffGain,
+      pinA: snap.pinA,
+      pairMode: snap.pairMode,
+      focusRegion: snap.focusRegion,
+    };
+    return buildGalleryPayload(
+      snap.isPairDeck
+        ? { ...commonArgs, pairs: snap.pairSpecs }
+        : snap.isCustomSet
+          ? {
+              ...commonArgs,
+              items: snap.itemSpecs.map((s) => ({
+                path: s.rawPath,
+                ...(s.label ? { label: s.label } : {}),
+                ...(s.group ? { group: s.group } : {}),
+                ...(s.note ? { note: s.note } : {}),
+                ...(s.compareWith !== undefined ? { compareWith: s.compareWith } : {}),
+                ...(s.compareLabel ? { compareLabel: s.compareLabel } : {}),
+                ...(s.preferredMode ? { preferredMode: s.preferredMode } : {}),
+                ...(s.overlayStyle ? { overlayStyle: s.overlayStyle } : {}),
+                ...(s.overlayOpacity !== undefined ? { overlayOpacity: s.overlayOpacity } : {}),
+                ...(s.focusRegion ? { focusRegion: s.focusRegion } : {}),
+              })),
+            }
+          : { ...commonArgs, path: snap.directory },
+      { recordHistory: false },
+    );
+  }
+
+  // Fallback empty open -> open most recent dir if available, else quick-start screen
+  const uiHash = await getGalleryUiHash();
   const targetPath = rawPath ? normalizeUserPath(rawPath) : recentDirs[0] || "";
   if (!targetPath) {
     return {
       ok: true,
       sessionId: SESSION_ID,
+      uiHash,
+      title: "Image Gallery",
       directory: "",
       parentDir: "",
       subdirs: [],
       items: [],
+      isPairDeck: false,
+      skipped: [],
       activeIndex: -1,
       compareIndex: -1,
       mode: mode || "single",
+      pinA: false,
+      pairMode: false,
+      reviews: {},
       quickPlaces,
+      isCustomSet: false,
+      ...getHistoryMeta(),
     };
   }
 
@@ -317,15 +1045,24 @@ async function buildGalleryPayload({
     return {
       ok: false,
       sessionId: SESSION_ID,
+      uiHash,
+      title: "Image Gallery",
       error: `Path not found: ${targetPath}`,
       directory: "",
       parentDir: "",
       subdirs: [],
       items: [],
+      isPairDeck: false,
+      skipped: [`${targetPath} (not found)`],
       activeIndex: -1,
       compareIndex: -1,
       mode: mode || "single",
+      pinA: false,
+      pairMode: false,
+      reviews: {},
       quickPlaces,
+      isCustomSet: false,
+      ...getHistoryMeta(),
     };
   }
 
@@ -362,12 +1099,13 @@ async function buildGalleryPayload({
         return {
           id,
           name,
+          displayName: name,
           path: full,
           url: buildImageUrl(id, Math.trunc(info.mtimeMs)),
           size: info.size,
         };
       } catch {
-        return { id, name, path: full, url: buildImageUrl(id), size: 0 };
+        return { id, name, displayName: name, path: full, url: buildImageUrl(id), size: 0 };
       }
     }),
   );
@@ -399,18 +1137,59 @@ async function buildGalleryPayload({
         : -1;
 
   const parentDir = dirname(dirPath);
+  const title =
+    (typeof rawTitle === "string" && rawTitle.trim()) ||
+    inferDefaultTitle([], false, dirPath);
+  const effectiveMode = mode || "single";
+
+  if (recordHistory && items.length > 0) {
+    pushHistorySnapshot({
+      id: `h${nextHistoryId++}`,
+      signature: `dir:${pathKey(dirPath)}`,
+      title,
+      count: items.length,
+      isCustomSet: false,
+      isPairDeck: false,
+      directory: dirPath,
+      itemSpecs: [],
+      pairSpecs: [],
+      mode: effectiveMode,
+      overlayStyle,
+      overlayOpacity,
+      diffGain,
+      activeIndex: idx,
+      compareIndex: cmpIdx,
+      pinA: Boolean(pinA),
+      pairMode: Boolean(pairMode),
+      focusRegion,
+    });
+  }
+
   return {
     ok: true,
     sessionId: SESSION_ID,
+    uiHash,
+    title,
     directory: dirPath,
     parentDir: parentDir !== dirPath ? parentDir : "",
     subdirs: subdirs.slice(0, 60),
     items,
+    isPairDeck: false,
+    skipped: [],
     totalImages: imageNames.length,
     activeIndex: idx,
     compareIndex: cmpIdx,
-    mode: mode || "single",
+    mode: effectiveMode,
+    ...(overlayStyle ? { overlayStyle } : {}),
+    ...(overlayOpacity !== undefined ? { overlayOpacity } : {}),
+    ...(diffGain !== undefined ? { diffGain } : {}),
+    pinA: Boolean(pinA),
+    pairMode: Boolean(pairMode),
+    ...(focusRegion ? { focusRegion } : {}),
+    reviews: serializeReviewsForPaths(items.map((it) => it.path)),
     quickPlaces: await getQuickPlaces(),
+    isCustomSet: false,
+    ...getHistoryMeta(),
   };
 }
 
@@ -420,16 +1199,89 @@ async function getHtmlCached(filePath) {
   const info = await stat(filePath);
   const cached = htmlCache.get(filePath);
   if (cached && cached.mtimeMs === info.mtimeMs) {
-    return cached.text;
+    return cached;
   }
   const text = await readFile(filePath, "utf-8");
-  htmlCache.set(filePath, { mtimeMs: info.mtimeMs, text });
-  return text;
+  const hash = createHash("sha256").update(text).digest("hex").slice(0, 10);
+  const entry = { mtimeMs: info.mtimeMs, text, hash };
+  htmlCache.set(filePath, entry);
+  return entry;
+}
+
+async function getGalleryUiHash() {
+  try {
+    const { hash } = await getHtmlCached(GALLERY_HTML_PATH);
+    return hash;
+  } catch {
+    return "";
+  }
+}
+
+function parseGalleryBundleParts(html) {
+  const cssMatch = html.match(/<style id="izv-style">([\s\S]*?)<\/style>/);
+  const bodyMatch = html.match(/<!--__BODY_START__-->([\s\S]*?)<!--__BODY_END__-->/);
+  const jsMatch = html.match(/<script id="izv-script">([\s\S]*?)<\/script>/);
+  return {
+    css: cssMatch ? cssMatch[1] : "",
+    bodyHtml: bodyMatch ? bodyMatch[1] : "",
+    js: jsMatch ? jsMatch[1] : "",
+  };
 }
 
 const server = new McpServer({
   name: "image-zoom-viewer",
-  version: "1.3.1",
+  version: "2.1.0",
+});
+
+const focusRegionSchema = z.object({
+  x: z.number().min(0).max(1).describe("Normalized left edge (0..1)."),
+  y: z.number().min(0).max(1).describe("Normalized top edge (0..1)."),
+  w: z.number().gt(0).max(1).describe("Normalized width (0..1)."),
+  h: z.number().gt(0).max(1).describe("Normalized height (0..1)."),
+});
+
+const itemInputSchema = z.object({
+  path: z.string().describe("Absolute path to the image file."),
+  label: z.string().optional().describe("Human-readable short label shown on badges and thumbnails."),
+  group: z.string().optional().describe("Optional group header in filmstrip (e.g. 'Front', 'Left', 'Summary')."),
+  note: z.string().optional().describe("Short metric or note displayed in the gallery status bar for this image."),
+  compareWith: z
+    .union([z.number().int().min(0), z.string()])
+    .optional()
+    .describe("Auto-pair this item (as B) against a reference (as A): pass either an index in `items` or a file path."),
+  compareLabel: z
+    .string()
+    .optional()
+    .describe("Optional label for an external `compareWith` path."),
+  preferredMode: z
+    .enum(ITEM_MODES)
+    .optional()
+    .describe("Optional view mode when this item is selected (e.g. 'single' for an overview sheet inside a split set)."),
+  overlayStyle: z.enum(OVERLAY_STYLES).optional().describe("Optional X-Ray blend style for this item."),
+  overlayOpacity: z.number().min(0).max(1).optional().describe("Optional X-Ray opacity (0..1) for this item."),
+  focusRegion: focusRegionSchema.optional().describe("Optional normalized ROI to auto-zoom into when this item is selected."),
+});
+
+const pairInputSchema = z.object({
+  a: z.string().describe("Reference / Before image path (Image A)."),
+  b: z.string().describe("Candidate / After image path (Image B)."),
+  label: z.string().optional().describe("Slide label in the filmstrip (e.g. 'Miğfer (Ön)' or 'Boot Cuff v004→v005')."),
+  labelA: z.string().optional().describe("Optional badge label for Image A."),
+  labelB: z.string().optional().describe("Optional badge label for Image B."),
+  group: z.string().optional().describe("Optional group divider in the filmstrip (e.g. 'Ön', 'Sol', 'Geri')."),
+  note: z.string().optional().describe("Short metric or status note shown for this pair."),
+  mode: z
+    .enum(COMPARE_MODES)
+    .optional()
+    .describe("Optional per-pair compare mode ('split', 'overlay', 'diff', 'side')."),
+  overlayStyle: z
+    .enum(OVERLAY_STYLES)
+    .optional()
+    .describe("Optional per-pair X-Ray style ('alpha', 'anaglyph', 'screen')."),
+  overlayOpacity: z.number().min(0).max(1).optional().describe("Optional per-pair X-Ray opacity (0..1)."),
+  focusRegion: focusRegionSchema
+    .optional()
+    .describe("Normalized 0..1 ROI to auto-zoom straight onto the compared detail for this pair."),
 });
 
 // Tool 1: Native single-click file viewer replacement
@@ -482,15 +1334,23 @@ registerAppTool(
   },
 );
 
-// Tool 2: Persistent aux_pane 0ms Image Gallery & A/B Compare panel
+// Tool 2: Persistent aux_pane 0ms Image Gallery & Review Cockpit
 registerAppTool(
   server,
   "open_image_gallery",
   {
     title: "Image Gallery",
     description:
-      "Opens or updates the persistent 0ms Image Gallery & Compare side panel. Proactively use whenever presenting 2+ images, before/after edits, comparisons, renders, or folder reviews. Curate `paths` to only the images relevant to the user's intent (or pass `path` to browse a whole folder), pick `mode` (`split` for before/after edits, `side` for 2-image comparison, `single` for 3+ browsing), and set `activeIndex`/`compareIndex` to pair A and B.",
+      "Opens or updates the persistent 0ms Image Gallery & Visual Review Cockpit in the side panel. For split/X-Ray/diff/before-after comparisons, prefer passing `pairs` ([{ a, b, label, mode?, overlayStyle?, focusRegion?, note? }]) so each ←/→ step automatically presents its exact pre-matched A↔B pair (and ROI), or use `items[].compareWith` in mixed sets so each part binds to its matching reference automatically.",
     inputSchema: z.object({
+      title: z
+        .string()
+        .optional()
+        .describe("Short title for the header bar (e.g. 'Guard Front & Side Alignment')."),
+      pairs: z
+        .array(pairInputSchema)
+        .optional()
+        .describe("Pre-matched A↔B comparison deck. Each entry is one ←/→ slide with its exact Reference A, Candidate B, optional mode/X-Ray style, label, note, and per-pair focusRegion."),
       path: z
         .string()
         .optional()
@@ -498,23 +1358,62 @@ registerAppTool(
       paths: z
         .array(z.string())
         .optional()
-        .describe("Curated ordered list of specific image paths matching the user's intent."),
+        .describe("Curated ordered list of specific image paths."),
+      labels: z
+        .array(z.string())
+        .optional()
+        .describe("Optional parallel display labels matching `paths`."),
+      items: z
+        .array(itemInputSchema)
+        .optional()
+        .describe("Rich curated items with path, label, group, note, optional `compareWith` reference binding, `preferredMode`, and `focusRegion`."),
       activeIndex: z
         .number()
         .int()
         .min(0)
         .optional()
-        .describe("Initial Image A index (defaults to 0)."),
+        .describe("Initial slide/Image A index (defaults to 0)."),
       compareIndex: z
         .number()
         .int()
         .min(0)
         .optional()
-        .describe("Initial Image B index for A/B, side-by-side, or split comparison."),
+        .describe("Initial Image B index when not using `pairs` or `compareWith`."),
       mode: z
-        .enum(["single", "side", "split"])
+        .enum(GALLERY_MODES)
         .optional()
-        .describe("View mode: 'split' (curtain slider for before/after), 'side' (side-by-side synced zoom), or 'single' (0ms folder/set browsing)."),
+        .describe("View mode: 'split' (curtain), 'overlay' (X-Ray alpha/anaglyph), 'diff' (pixel delta heatmap), 'side' (synced 2-up), 'grid' (multi-up synced), or 'single'."),
+      overlayStyle: z
+        .enum(OVERLAY_STYLES)
+        .optional()
+        .describe("Default X-Ray blend style when `mode='overlay'`: 'alpha', 'anaglyph' (Red/Cyan alignment), or 'screen'."),
+      overlayOpacity: z
+        .number()
+        .min(0)
+        .max(1)
+        .optional()
+        .describe("Default X-Ray overlay opacity (0..1, default 0.5)."),
+      diffGain: z
+        .number()
+        .min(1)
+        .max(8)
+        .optional()
+        .describe("Default Diff heatmap gain multiplier (1..8, default 3)."),
+      pinA: z
+        .boolean()
+        .optional()
+        .describe("Pin Image A (e.g. single reference) so ←/→ cycles Image B through candidates."),
+      pairMode: z
+        .boolean()
+        .optional()
+        .describe("Step consecutive pairs (0,1) -> (2,3) -> (4,5) together when using flat `paths`."),
+      append: z
+        .boolean()
+        .optional()
+        .describe("Append new `pairs`/`paths`/`items` onto the currently open gallery set instead of replacing it."),
+      focusRegion: focusRegionSchema
+        .optional()
+        .describe("Normalized 0..1 bounding box to zoom directly into on open."),
     }),
     _meta: {
       ui: {
@@ -531,34 +1430,96 @@ registerAppTool(
     },
   },
   async (args) => {
-    const payload = await buildGalleryPayload(args || {});
-    const summary = payload.ok
-      ? payload.items.length > 0
-        ? `Opened Image Gallery with ${payload.items.length} image(s)${payload.directory ? ` from ${payload.directory}` : ""}.`
-        : payload.directory
-          ? `Opened Image Gallery at ${payload.directory} (no images found, ${payload.subdirs.length} subfolder(s)).`
-          : "Opened Image Gallery. Paste a folder path or drop images to browse."
-      : payload.error || "Could not open path.";
+    const payload = await buildGalleryPayload(args || {}, { recordHistory: true });
+    const parts = [];
+    if (!payload.ok) {
+      parts.push(payload.error || "Could not open path.");
+    } else if (payload.isPairDeck && Array.isArray(payload.pairSlides) && payload.pairSlides.length > 0) {
+      const flags = [`mode=${payload.mode}`];
+      if (payload.overlayStyle) flags.push(`overlayStyle=${payload.overlayStyle}`);
+      if (payload.pairSlides.some((s) => Boolean(s.focusRegion))) flags.push("per-pair ROI");
+      parts.push(
+        `Opened Image Gallery Pair Deck ("${payload.title}", ${payload.pairSlides.length} pre-matched pair(s), ${flags.join(", ")}).`,
+      );
+      const first = payload.pairSlides[payload.activeIndex] || payload.pairSlides[0];
+      if (
+        first?.a?.width &&
+        first?.b?.width &&
+        (first.a.width !== first.b.width || first.a.height !== first.b.height)
+      ) {
+        parts.push(
+          `Active pair #${payload.activeIndex + 1}: A=${first.a.displayName} (${first.a.width}x${first.a.height}) vs B=${first.b.displayName} (${first.b.width}x${first.b.height}, auto-scaled).`,
+        );
+      }
+      if (Array.isArray(payload.skipped) && payload.skipped.length > 0) {
+        parts.push(
+          `Warning: skipped ${payload.skipped.length} invalid/missing path(s): ${payload.skipped.slice(0, 5).join("; ")}${payload.skipped.length > 5 ? " ..." : ""}`,
+        );
+      }
+    } else if (payload.items.length > 0) {
+      const flags = [];
+      if (payload.mode) flags.push(`mode=${payload.mode}`);
+      if (payload.overlayStyle) flags.push(`overlayStyle=${payload.overlayStyle}`);
+      if (payload.pinA) flags.push("pinA");
+      if (payload.pairMode) flags.push("pairMode");
+      if (payload.items.some((it) => typeof it.compareWithIndex === "number" || Boolean(it.pairedRef))) {
+        flags.push("auto-paired");
+      }
+      if (payload.focusRegion) flags.push("focusRegion");
+      parts.push(
+        `Opened Image Gallery ("${payload.title}", ${payload.items.length} image(s), ${flags.join(", ")}).`,
+      );
+      const itemA = payload.items[payload.activeIndex];
+      const itemB = payload.items[payload.compareIndex];
+      if (itemA?.width && itemB?.width && (itemA.width !== itemB.width || itemA.height !== itemB.height)) {
+        parts.push(
+          `Compare pair dimensions: A=${itemA.displayName} (${itemA.width}x${itemA.height}) vs B=${itemB.displayName} (${itemB.width}x${itemB.height}, auto-scaled to match).`,
+        );
+      }
+      if (Array.isArray(payload.skipped) && payload.skipped.length > 0) {
+        parts.push(
+          `Warning: skipped ${payload.skipped.length} invalid/missing path(s): ${payload.skipped.slice(0, 5).join("; ")}${payload.skipped.length > 5 ? " ..." : ""}`,
+        );
+      }
+    } else if (payload.directory) {
+      parts.push(
+        `Opened Image Gallery at ${payload.directory} (no images found, ${payload.subdirs.length} subfolder(s)).`,
+      );
+    } else {
+      parts.push("Opened Image Gallery. Paste a folder path or drop images to browse.");
+    }
     return {
-      content: [{ type: "text", text: summary }],
+      content: [{ type: "text", text: parts.join(" ") }],
       structuredContent: payload,
     };
   },
 );
 
-// Tool 3 (app-only): Interactive folder browsing & stale-session rehydration from inside the Gallery UI
+// Tool 3 (app-only): Interactive folder browsing, custom-set/pair-deck refresh & stale-session rehydration
 registerAppTool(
   server,
   "gallery_browse",
   {
     title: "Browse Gallery Path",
-    description: "Loads a directory, image file, or explicit image list inside Image Gallery.",
+    description: "Loads a directory, image file, curated set, or pair deck inside Image Gallery.",
     inputSchema: z.object({
+      title: z.string().optional(),
       path: z.string().optional(),
       paths: z.array(z.string()).optional(),
+      labels: z.array(z.string()).optional(),
+      items: z.array(itemInputSchema).optional(),
+      pairs: z.array(pairInputSchema).optional(),
       activeIndex: z.number().int().min(0).optional(),
       compareIndex: z.number().int().min(0).optional(),
-      mode: z.enum(["single", "side", "split"]).optional(),
+      mode: z.enum(GALLERY_MODES).optional(),
+      overlayStyle: z.enum(OVERLAY_STYLES).optional(),
+      overlayOpacity: z.number().min(0).max(1).optional(),
+      diffGain: z.number().min(1).max(8).optional(),
+      pinA: z.boolean().optional(),
+      pairMode: z.boolean().optional(),
+      append: z.boolean().optional(),
+      focusRegion: focusRegionSchema.optional(),
+      recordHistory: z.boolean().optional(),
     }),
     _meta: {
       ui: {
@@ -567,7 +1528,8 @@ registerAppTool(
     },
   },
   async (args) => {
-    const payload = await buildGalleryPayload(args || {});
+    const recHist = typeof args?.recordHistory === "boolean" ? args.recordHistory : true;
+    const payload = await buildGalleryPayload(args || {}, { recordHistory: recHist });
     return {
       content: [{ type: "text", text: payload.ok ? "ok" : payload.error || "error" }],
       structuredContent: payload,
@@ -575,7 +1537,113 @@ registerAppTool(
   },
 );
 
-// Tool 4 (app-only): Base64 fallback if loopback binary image load is ever blocked or server restarted mid-view
+// Tool 4 (app-only): Session set history navigation (0 model tokens)
+registerAppTool(
+  server,
+  "gallery_history",
+  {
+    title: "Navigate Gallery Set History",
+    description: "Lists or jumps to a previous curated set, pair deck, or folder in session history.",
+    inputSchema: z.object({
+      action: z.enum(["list", "goto"]),
+      index: z.number().int().min(0).optional(),
+    }),
+    _meta: {
+      ui: {
+        visibility: ["app"],
+      },
+    },
+  },
+  async ({ action, index }) => {
+    if (action === "list") {
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: { ok: true, ...getHistoryMeta() },
+      };
+    }
+    if (typeof index !== "number" || index < 0 || index >= historyStack.length) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "History index out of range." }],
+      };
+    }
+    historyCursor = index;
+    const snap = historyStack[index];
+    const commonArgs = {
+      title: snap.title,
+      activeIndex: snap.activeIndex,
+      compareIndex: snap.compareIndex >= 0 ? snap.compareIndex : undefined,
+      mode: snap.mode,
+      overlayStyle: snap.overlayStyle,
+      overlayOpacity: snap.overlayOpacity,
+      diffGain: snap.diffGain,
+      pinA: snap.pinA,
+      pairMode: snap.pairMode,
+      focusRegion: snap.focusRegion,
+    };
+    const payload = await buildGalleryPayload(
+      snap.isPairDeck
+        ? { ...commonArgs, pairs: snap.pairSpecs }
+        : snap.isCustomSet
+          ? {
+              ...commonArgs,
+              items: snap.itemSpecs.map((s) => ({
+                path: s.rawPath,
+                ...(s.label ? { label: s.label } : {}),
+                ...(s.group ? { group: s.group } : {}),
+                ...(s.note ? { note: s.note } : {}),
+                ...(s.compareWith !== undefined ? { compareWith: s.compareWith } : {}),
+                ...(s.compareLabel ? { compareLabel: s.compareLabel } : {}),
+                ...(s.preferredMode ? { preferredMode: s.preferredMode } : {}),
+                ...(s.overlayStyle ? { overlayStyle: s.overlayStyle } : {}),
+                ...(s.overlayOpacity !== undefined ? { overlayOpacity: s.overlayOpacity } : {}),
+                ...(s.focusRegion ? { focusRegion: s.focusRegion } : {}),
+              })),
+            }
+          : { ...commonArgs, path: snap.directory },
+      { recordHistory: false },
+    );
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: payload,
+    };
+  },
+);
+
+// Tool 5 (app-only): Persist user triage verdicts, notes & visual pin/box annotations in server memory
+registerAppTool(
+  server,
+  "gallery_sync_review",
+  {
+    title: "Sync Image Review State",
+    description: "Persists approval verdicts, notes, and visual annotations per image path.",
+    inputSchema: z.object({
+      reviews: z.record(z.string(), z.unknown()),
+    }),
+    _meta: {
+      ui: {
+        visibility: ["app"],
+      },
+    },
+  },
+  async ({ reviews }) => {
+    if (reviews && typeof reviews === "object") {
+      for (const [rawPath, entry] of Object.entries(reviews)) {
+        const abs = normalizeUserPath(rawPath);
+        if (!abs) continue;
+        const k = pathKey(abs);
+        if (entry === null) reviewsByPath.delete(k);
+        else reviewsByPath.set(k, entry);
+      }
+    }
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: { ok: true, count: reviewsByPath.size },
+    };
+  },
+);
+
+// Tool 6 (app-only): Base64 fallback if loopback binary image load is ever blocked or server restarted mid-view
 registerAppTool(
   server,
   "gallery_read_image",
@@ -635,10 +1703,192 @@ registerAppTool(
   },
 );
 
+const MAX_CLIPBOARD_PNG_BYTES = 24 * 1024 * 1024;
+
+function runExecFile(cmd, args, opts = {}) {
+  return new Promise((resolveExec, rejectExec) => {
+    const child = execFile(cmd, args, { timeout: 12000, ...opts }, (err, stdout, stderr) => {
+      if (err) rejectExec(new Error(stderr?.trim() || err.message));
+      else resolveExec(stdout);
+    });
+    if (opts.stdinBuffer !== undefined && child.stdin) {
+      child.stdin.end(opts.stdinBuffer);
+    }
+  });
+}
+
+async function copyTextToOsClipboard(text) {
+  if (process.platform === "win32") {
+    const b64 = Buffer.from(text, "utf-8").toString("base64");
+    const ps = [
+      "Add-Type -AssemblyName System.Windows.Forms;",
+      "$t = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:IZV_CLIP_B64));",
+      "[System.Windows.Forms.Clipboard]::SetText($t);",
+    ].join(" ");
+    await runExecFile("powershell.exe", ["-NoProfile", "-STA", "-Command", ps], {
+      env: { ...process.env, IZV_CLIP_B64: b64 },
+    });
+    return;
+  }
+  if (process.platform === "darwin") {
+    await runExecFile("pbcopy", [], { stdinBuffer: Buffer.from(text, "utf-8") });
+    return;
+  }
+  try {
+    await runExecFile("wl-copy", [], { stdinBuffer: Buffer.from(text, "utf-8") });
+  } catch {
+    await runExecFile("xclip", ["-selection", "clipboard"], {
+      stdinBuffer: Buffer.from(text, "utf-8"),
+    });
+  }
+}
+
+async function copyImageFileToOsClipboard(filePath) {
+  if (process.platform === "win32") {
+    const ps = [
+      "Add-Type -AssemblyName System.Windows.Forms;",
+      "Add-Type -AssemblyName System.Drawing;",
+      "$src = [System.Drawing.Image]::FromFile($env:IZV_CLIP_IMG);",
+      "$bmp = New-Object System.Drawing.Bitmap($src);",
+      "$src.Dispose();",
+      "[System.Windows.Forms.Clipboard]::SetImage($bmp);",
+      "$bmp.Dispose();",
+    ].join(" ");
+    await runExecFile("powershell.exe", ["-NoProfile", "-STA", "-Command", ps], {
+      env: { ...process.env, IZV_CLIP_IMG: filePath },
+    });
+    return;
+  }
+  if (process.platform === "darwin") {
+    const escaped = filePath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    await runExecFile("osascript", [
+      "-e",
+      `set the clipboard to (read (POSIX file "${escaped}") as «class PNGf»)`,
+    ]);
+    return;
+  }
+  const data = await readFile(filePath);
+  try {
+    await runExecFile("wl-copy", ["--type", "image/png"], { stdinBuffer: data });
+  } catch {
+    await runExecFile("xclip", ["-selection", "clipboard", "-t", "image/png"], {
+      stdinBuffer: data,
+    });
+  }
+}
+
+// Tool 7 (app-only): OS Clipboard fallback for text (full paths) and PNG images (raw or composite views)
+registerAppTool(
+  server,
+  "gallery_copy_clipboard",
+  {
+    title: "Copy Path or Image to Clipboard",
+    description: "Copies UTF-8 text or a PNG image (from disk path or base64 composite) to the OS clipboard.",
+    inputSchema: z.object({
+      kind: z.enum(["text", "image"]),
+      text: z.string().optional(),
+      path: z.string().optional(),
+      pngBase64: z.string().optional(),
+    }),
+    _meta: {
+      ui: {
+        visibility: ["app"],
+      },
+    },
+  },
+  async ({ kind, text, path: rawPath, pngBase64 }) => {
+    try {
+      if (kind === "text") {
+        if (!text) {
+          return { isError: true, content: [{ type: "text", text: "Missing text to copy." }] };
+        }
+        await copyTextToOsClipboard(text);
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      }
+
+      if (pngBase64) {
+        const buf = Buffer.from(pngBase64, "base64");
+        if (buf.byteLength === 0 || buf.byteLength > MAX_CLIPBOARD_PNG_BYTES) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Composite image empty or exceeds 24 MiB limit." }],
+          };
+        }
+        const tmpFile = join(tmpdir(), `izv_clip_${randomBytes(6).toString("hex")}.png`);
+        await writeFile(tmpFile, buf);
+        try {
+          await copyImageFileToOsClipboard(tmpFile);
+        } finally {
+          await unlink(tmpFile).catch(() => {});
+        }
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      }
+
+      if (rawPath) {
+        const abs = normalizeUserPath(rawPath);
+        if (!abs || !IMAGE_EXT_SET.has(extname(abs).toLowerCase())) {
+          return { isError: true, content: [{ type: "text", text: "Invalid image path." }] };
+        }
+        const info = await stat(abs);
+        if (!info.isFile()) {
+          return { isError: true, content: [{ type: "text", text: "Image file not found." }] };
+        }
+        await copyImageFileToOsClipboard(abs);
+        return { content: [{ type: "text", text: "ok" }], structuredContent: { ok: true } };
+      }
+
+      return { isError: true, content: [{ type: "text", text: "Provide path or pngBase64." }] };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: err instanceof Error ? err.message : "Clipboard copy failed." }],
+      };
+    }
+  },
+);
+
+// Tool 8 (app-only): Live UI hot-swap bundle fetcher (0 model tokens)
+registerAppTool(
+  server,
+  "gallery_get_ui",
+  {
+    title: "Fetch Latest Gallery UI Bundle",
+    description: "Returns the latest compiled Gallery CSS, body markup, and JS for live hot-swap without reopening the tab.",
+    inputSchema: z.object({}),
+    _meta: {
+      ui: {
+        visibility: ["app"],
+      },
+    },
+  },
+  async () => {
+    try {
+      const { text, hash } = await getHtmlCached(GALLERY_HTML_PATH);
+      const parts = parseGalleryBundleParts(text);
+      if (!parts.bodyHtml || !parts.js) {
+        return { isError: true, content: [{ type: "text", text: "Invalid gallery bundle markers." }] };
+      }
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          ok: true,
+          sessionId: SESSION_ID,
+          uiHash: hash,
+          ...parts,
+        },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: err instanceof Error ? err.message : "Could not read gallery UI." }],
+      };
+    }
+  },
+);
+
 async function main() {
   await startLocalImageServer();
 
-  // Warm HTML caches
   await Promise.all([
     getHtmlCached(VIEWER_HTML_PATH).catch(() => {}),
     getHtmlCached(GALLERY_HTML_PATH).catch(() => {}),
@@ -654,7 +1904,7 @@ async function main() {
       _meta: { ui: { prefersBorder: false } },
     },
     async () => {
-      const html = await getHtmlCached(VIEWER_HTML_PATH);
+      const { text: html } = await getHtmlCached(VIEWER_HTML_PATH);
       return {
         contents: [
           {
@@ -679,15 +1929,16 @@ async function main() {
     GALLERY_RESOURCE_URI,
     {
       description:
-        "Persistent 0ms folder gallery and A/B/Side-by-Side/Split-Slider image comparison panel.",
+        "Persistent 0ms visual review cockpit with agent-paired Split/X-Ray/Diff decks, auto-paired items, Synced Grid, Loupe, and two-way chat feedback.",
       mimeType: RESOURCE_MIME_TYPE,
       _meta: { ui: galleryUiMeta },
     },
     async () => {
-      const rawHtml = await getHtmlCached(GALLERY_HTML_PATH);
+      const { text: rawHtml, hash } = await getHtmlCached(GALLERY_HTML_PATH);
       const html = rawHtml.replace(
         "</head>",
-        () => `<meta name="izv-session" content="${SESSION_ID}" /></head>`,
+        () =>
+          `<meta name="izv-session" content="${SESSION_ID}" /><meta name="izv-ui-hash" content="${hash}" /></head>`,
       );
       return {
         contents: [

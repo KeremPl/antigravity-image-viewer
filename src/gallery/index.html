@@ -3,14 +3,82 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Image Gallery & Compare</title>
-  <style>/*__INLINE_CSS__*/</style>
+  <title>Image Gallery & Review Cockpit</title>
+  <style id="izv-style">/*__INLINE_CSS__*/</style>
 </head>
 <body data-bg="checker" data-mode="single">
+  <div id="app-root"><!--__BODY_START__-->
+  <!-- Hidden SVG Filter Bank for GPU X-Ray Anaglyph & Diff Gain -->
+  <svg class="svg-defs" width="0" height="0" aria-hidden="true">
+    <defs>
+      <filter id="izv-tint-red" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="
+          1 0 0 0 0
+          0 0.25 0 0 0
+          0 0 0.25 0 0
+          0 0 0 1 0" />
+      </filter>
+      <filter id="izv-tint-cyan" color-interpolation-filters="sRGB">
+        <feColorMatrix type="matrix" values="
+          0.2 0 0 0 0
+          0 1 0 0 0
+          0 0 1 0 0
+          0 0 0 1 0" />
+      </filter>
+      <filter id="izv-diff-boost" color-interpolation-filters="sRGB">
+        <feComponentTransfer>
+          <feFuncR id="diff-slope-r" type="linear" slope="3" intercept="0" />
+          <feFuncG id="diff-slope-g" type="linear" slope="3" intercept="0" />
+          <feFuncB id="diff-slope-b" type="linear" slope="3" intercept="0" />
+        </feComponentTransfer>
+      </filter>
+    </defs>
+  </svg>
+
   <div class="gallery-shell">
-    <!-- Row 1: Path & Folder Navigation -->
-    <div class="path-bar">
-      <button id="btn-up" class="btn icon-btn" type="button" title="Parent folder (Backspace)" disabled>↑</button>
+    <!-- Row 1: Smart Compact Header -->
+    <div class="header-bar">
+      <div class="header-left">
+        <div class="history-nav">
+          <button id="btn-hist-prev" class="btn icon-btn" type="button" title="Previous gallery set" disabled>
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+          </button>
+          <button id="btn-hist-next" class="btn icon-btn" type="button" title="Next gallery set" disabled>
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+          </button>
+        </div>
+        <button id="btn-title" class="header-title-btn" type="button" title="Gallery set history">
+          <span id="header-title" class="header-title">Image Gallery</span>
+          <span id="header-count" class="count-pill hidden">0</span>
+        </button>
+        <div id="breadcrumb-bar" class="breadcrumb-bar hidden"></div>
+      </div>
+
+      <div class="header-right">
+        <button id="btn-toggle-path" class="btn icon-btn" type="button" title="Toggle path bar (Ctrl+L)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>
+        </button>
+        <button id="btn-refresh" class="btn icon-btn" type="button" title="Refresh images from disk">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 3v3h-3"/></svg>
+        </button>
+        <button id="btn-subfolders" class="btn text-btn hidden" type="button" title="Toggle subfolders">Folders</button>
+        <div id="agent-cta-group" class="agent-cta-group hidden">
+          <button id="btn-attach-ctx" class="btn cta-btn" type="button" title="Attach review or active view as context pill on your next chat message">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 4.8L6.2 10.1a1.6 1.6 0 1 1-2.3-2.3l5.9-5.9a2.7 2.7 0 0 1 3.8 3.8l-6 6a3.8 3.8 0 0 1-5.4-5.4l5.4-5.4"/></svg>
+            <span id="attach-ctx-label">Attach</span>
+          </button>
+          <button id="btn-send-msg" class="btn icon-btn cta-send-btn hidden" type="button" title="Send review directly to chat">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2L7 9"/><path d="M14 2l-4.5 12-2.5-5-5-2.5z"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Collapsible Path Bar (hidden by default for curated sets) -->
+    <div id="path-bar" class="path-bar hidden">
+      <button id="btn-up" class="btn icon-btn" type="button" title="Parent folder" disabled>
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5V3.5"/><path d="M4 7.5L8 3.5l4 4"/></svg>
+      </button>
       <form id="path-form" class="path-form">
         <input
           id="path-input"
@@ -18,56 +86,98 @@
           type="text"
           spellcheck="false"
           autocomplete="off"
-          placeholder="Paste folder or image path (Enter to open) — or drag & drop images…"
+          placeholder="Paste folder or image path (Enter) — or drag & drop images…"
         />
         <button id="btn-go" class="btn text-btn" type="submit" title="Open path">Open</button>
       </form>
-      <button id="btn-refresh" class="btn icon-btn" type="button" title="Refresh folder">↻</button>
-      <button id="btn-subfolders" class="btn text-btn hidden" type="button" title="Toggle subfolders">Folders</button>
     </div>
 
     <!-- Optional Subfolders drawer -->
     <div id="subdir-bar" class="subdir-bar hidden"></div>
 
-    <!-- Row 2: Controls & Compare Modes -->
+    <!-- Row 2: Crisp Non-Wrapping Primary Toolbar -->
     <header class="toolbar" role="toolbar" aria-label="Gallery controls">
       <div class="toolbar-group">
-        <button id="btn-prev" class="btn icon-btn" type="button" title="Previous image (← / [ / PageUp)">‹</button>
+        <button id="btn-prev" class="btn icon-btn" type="button" title="Previous (← / [ / PageUp)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+        </button>
         <span id="nav-counter" class="nav-counter">0 / 0</span>
-        <button id="btn-next" class="btn icon-btn" type="button" title="Next image (→ / ] / PageDown)">›</button>
+        <button id="btn-next" class="btn icon-btn" type="button" title="Next (→ / ] / PageDown)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+        </button>
         <span class="sep" aria-hidden="true"></span>
-        <div class="segmented" role="group" aria-label="Compare mode">
+        <div class="segmented" role="group" aria-label="View mode">
           <button id="btn-mode-single" class="btn text-btn active" type="button" title="Single view (Esc)">Single</button>
           <button id="btn-mode-ab" class="btn text-btn" type="button" title="0ms A/B Blink Toggle (Q)">A/B</button>
-          <button id="btn-mode-side" class="btn text-btn" type="button" title="Side-by-Side Synced Compare (S)">Side</button>
-          <button id="btn-mode-split" class="btn text-btn" type="button" title="Split Curtain Slider Compare (C)">Split</button>
+          <button id="btn-mode-side" class="btn text-btn" type="button" title="Side-by-Side Synced (S)">Side</button>
+          <button id="btn-mode-split" class="btn text-btn" type="button" title="Split Curtain Slider (C)">Split</button>
+          <button id="btn-mode-overlay" class="btn text-btn" type="button" title="X-Ray / Opacity Overlay (O)">X-Ray</button>
+          <button id="btn-mode-diff" class="btn text-btn" type="button" title="Pixel Difference Heatmap (D)">Diff</button>
+          <button id="btn-mode-grid" class="btn text-btn" type="button" title="Synced Multi-Up Grid (G)">Grid</button>
         </div>
       </div>
 
-      <div class="toolbar-group">
-        <button id="btn-zoom-out" class="btn icon-btn" type="button" title="Zoom out (-)">−</button>
+      <div class="toolbar-group toolbar-right">
+        <button id="btn-zoom-out" class="btn icon-btn" type="button" title="Zoom out (-)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3.5 8h9"/></svg>
+        </button>
         <button id="btn-zoom-level" class="btn zoom-readout" type="button" title="Toggle Fit / 100%">100%</button>
-        <button id="btn-zoom-in" class="btn icon-btn" type="button" title="Zoom in (+)">+</button>
+        <button id="btn-zoom-in" class="btn icon-btn" type="button" title="Zoom in (+)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>
+        </button>
         <button id="btn-fit" class="btn text-btn" type="button" title="Fit to view (F / 0)">Fit</button>
         <button id="btn-actual" class="btn text-btn" type="button" title="Actual 1:1 pixels (1)">1:1</button>
         <span class="sep" aria-hidden="true"></span>
-        <button id="btn-lock" class="btn text-btn" type="button" title="Lock zoom & pan across switches (L)">Lock</button>
-        <button id="btn-rotate" class="btn icon-btn" type="button" title="Rotate 90° (R)">↻</button>
-        <button id="btn-flip" class="btn icon-btn" type="button" title="Flip horizontal (H)">⇄</button>
-        <button id="btn-pixel" class="btn text-btn" type="button" title="Crisp pixels (P)">Px</button>
-        <button id="btn-bg" class="btn text-btn" type="button" title="Background: Checker / Dark / Light (B)">BG</button>
-        <button id="btn-filmstrip" class="btn text-btn active" type="button" title="Toggle filmstrip (T)">Strip</button>
+        <button id="btn-mark" class="btn icon-btn" type="button" title="Pin / Box annotation mode (M)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 14s4.5-4.2 4.5-7.8A4.5 4.5 0 1 0 3.5 6.2C3.5 9.8 8 14 8 14z"/><circle cx="8" cy="6.2" r="1.5"/></svg>
+        </button>
+        <button id="btn-loupe" class="btn icon-btn" type="button" title="Pixel coordinates & RGB/ΔRGB Eyedropper (I)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11.7 2.3a1.8 1.8 0 0 1 2.5 2.5L11 8l-1-1-4.8 4.8-2.4.7.7-2.4L8.3 5.3l-1-1z"/></svg>
+        </button>
+        <button id="btn-copy-view" class="btn icon-btn" type="button" title="Copy current view / Split / X-Ray composite to clipboard (Ctrl+C)">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H11"/></svg>
+        </button>
+        <button id="btn-more" class="btn icon-btn" type="button" title="More view options & shortcuts">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></svg>
+        </button>
       </div>
     </header>
 
+    <!-- Popover: View Options Menu -->
+    <div id="more-menu" class="popover-menu hidden" role="menu">
+      <div class="menu-section">Clipboard</div>
+      <button id="menu-copy-view" class="menu-item" type="button"><span>Copy View / Composite</span><kbd>Ctrl+C</kbd></button>
+      <button id="menu-copy-a" class="menu-item" type="button"><span>Copy Raw Image A</span></button>
+      <button id="menu-copy-b" class="menu-item" type="button"><span>Copy Raw Image B</span></button>
+      <button id="menu-copy-path" class="menu-item" type="button"><span>Copy Full File Path</span><kbd>Ctrl+Shift+C</kbd></button>
+      <div class="menu-divider"></div>
+      <div class="menu-section">Comparison</div>
+      <button id="menu-pin-a" class="menu-item" type="button"><span>Pin A (Cycle B with ←/→)</span><kbd>K</kbd></button>
+      <button id="menu-pair" class="menu-item" type="button"><span>Pair Step Mode (0,1 → 2,3)</span><kbd>E</kbd></button>
+      <button id="menu-swap" class="menu-item" type="button"><span>Swap A ↔ B</span><kbd>X</kbd></button>
+      <button id="menu-lock" class="menu-item" type="button"><span>Lock Zoom &amp; Pan</span><kbd>L</kbd></button>
+      <div class="menu-divider"></div>
+      <div class="menu-section">Transform &amp; Canvas</div>
+      <button id="menu-rotate" class="menu-item" type="button"><span>Rotate 90° CW</span><kbd>R</kbd></button>
+      <button id="menu-flip" class="menu-item" type="button"><span>Flip Horizontal</span><kbd>H</kbd></button>
+      <button id="menu-pixel" class="menu-item" type="button"><span id="menu-pixel-label">Pixels: Auto</span><kbd>P</kbd></button>
+      <button id="menu-bg" class="menu-item" type="button"><span id="menu-bg-label">Background: Checker</span><kbd>B</kbd></button>
+      <button id="menu-filmstrip" class="menu-item" type="button"><span>Show Filmstrip</span><kbd>T</kbd></button>
+      <div class="menu-divider"></div>
+      <button id="menu-shortcuts" class="menu-item" type="button"><span>Keyboard Shortcuts</span><kbd>?</kbd></button>
+    </div>
+
+    <!-- Popover: History Dropdown -->
+    <div id="history-menu" class="popover-menu history-menu hidden" role="menu"></div>
+
     <!-- Main Canvas Area -->
     <main id="workspace" class="workspace" tabindex="0">
-      <!-- Pane A (Single, Side-Left, or Split Base) -->
+      <!-- Pane A (Single, Side-Left, Split/Overlay/Diff Base) -->
       <div id="pane-a" class="pane pane-a">
         <div id="stage-a" class="stage">
           <img id="img-a" class="viewer-image is-empty" alt="" draggable="false" />
         </div>
-        <!-- Split Overlay inside Pane A -->
+        <!-- Overlay Layer inside Pane A (used by Split, X-Ray Overlay, and Diff modes) -->
         <div id="split-layer" class="split-layer hidden">
           <div id="stage-split" class="stage">
             <img id="img-split" class="viewer-image is-empty" alt="" draggable="false" />
@@ -76,6 +186,9 @@
         <div id="split-divider" class="split-divider hidden" aria-label="Drag to compare">
           <div class="split-knob">⇆</div>
         </div>
+        <!-- Screen-space crisp annotation overlay for Pane A -->
+        <div id="annot-layer-a" class="annot-layer"></div>
+        <!-- Interactive Badges -->
         <div id="badge-a" class="pane-badge hidden"></div>
         <div id="badge-split-b" class="pane-badge pane-badge-right hidden"></div>
       </div>
@@ -85,23 +198,62 @@
         <div id="stage-b" class="stage">
           <img id="img-b" class="viewer-image is-empty" alt="" draggable="false" />
         </div>
+        <div id="annot-layer-b" class="annot-layer"></div>
         <div id="badge-b" class="pane-badge pane-badge-b hidden"></div>
       </div>
+
+      <!-- Synced Multi-Up Grid View -->
+      <div id="grid-view" class="grid-view hidden" data-layout="auto"></div>
+
+      <!-- Contextual Mode Sub-Bar (X-Ray / Diff / Grid / Mark) -->
+      <div id="mode-controls" class="mode-controls hidden"></div>
+
+      <!-- Quick Review Triage Bar (Bottom-Left) -->
+      <div id="review-bar" class="review-bar hidden">
+        <span id="review-target" class="review-target"></span>
+        <button id="btn-rev-approve" class="rev-btn rev-approve" type="button" title="Approve (V)">✓</button>
+        <button id="btn-rev-revise" class="rev-btn rev-revise" type="button" title="Needs Revision (N)">✎</button>
+        <button id="btn-rev-reject" class="rev-btn rev-reject" type="button" title="Reject (Delete)">✕</button>
+        <button id="btn-rev-note" class="rev-btn rev-note" type="button" title="Add/Edit note for this image">
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v8h-6l-3 2v-2h-2z"/></svg>
+        </button>
+      </div>
+
+      <!-- Inline Note Popover (for image note or annotation pin/box note) -->
+      <div id="note-popover" class="note-popover hidden">
+        <div id="note-popover-title" class="note-popover-title">Note</div>
+        <input id="note-input" class="note-input" type="text" placeholder="Type short feedback (Enter to save)…" />
+        <div class="note-popover-actions">
+          <button id="btn-note-delete" class="btn text-btn danger-text hidden" type="button">Delete</button>
+          <div class="note-popover-right">
+            <button id="btn-note-cancel" class="btn text-btn" type="button">Cancel</button>
+            <button id="btn-note-save" class="btn text-btn primary-btn" type="button">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Loupe / Eyedropper HUD -->
+      <div id="loupe-hud" class="loupe-hud hidden"></div>
 
       <!-- Empty / Quick Start Overlay -->
       <div id="empty-overlay" class="empty-overlay">
         <div class="empty-card">
-          <div class="empty-title">Image Gallery &amp; Compare</div>
+          <div class="empty-title">Image Gallery &amp; Review Cockpit</div>
           <div id="empty-sub" class="empty-sub">
             Paste a folder or image path above, ask the agent to open images here, or drag &amp; drop files onto this panel.
           </div>
           <div id="quick-places" class="quick-places"></div>
           <div class="empty-hints">
             <span><kbd>←</kbd> <kbd>→</kbd> 0ms Browse</span>
-            <span><kbd>Q</kbd> A/B Blink</span>
-            <span><kbd>S</kbd> Side-by-Side</span>
-            <span><kbd>C</kbd> Split Slider</span>
-            <span><kbd>L</kbd> Lock Zoom</span>
+            <span><kbd>Q</kbd> A/B</span>
+            <span><kbd>S</kbd> Side</span>
+            <span><kbd>C</kbd> Split</span>
+            <span><kbd>O</kbd> X-Ray</span>
+            <span><kbd>D</kbd> Diff</span>
+            <span><kbd>G</kbd> Grid</span>
+            <span><kbd>K</kbd> Pin A</span>
+            <span><kbd>M</kbd> Mark</span>
+            <span><kbd>I</kbd> RGB</span>
           </div>
         </div>
       </div>
@@ -111,18 +263,53 @@
         <div class="drop-box">Drop image files to inspect &amp; compare</div>
       </div>
 
+      <!-- Keyboard Shortcuts Modal -->
+      <div id="shortcuts-modal" class="shortcuts-modal hidden">
+        <div class="shortcuts-card">
+          <div class="shortcuts-header">
+            <span>Keyboard Shortcuts</span>
+            <button id="btn-close-shortcuts" class="btn icon-btn" type="button">✕</button>
+          </div>
+          <div class="shortcuts-grid">
+            <div><kbd>←</kbd> <kbd>→</kbd></div><div>Next / Prev (or Cycle B / Pair)</div>
+            <div><kbd>Shift+Arrows</kbd></div><div>Pan zoomed canvas</div>
+            <div><kbd>Q</kbd> / <kbd>S</kbd> / <kbd>C</kbd></div><div>A/B Blink / Side-by-Side / Split</div>
+            <div><kbd>O</kbd> / <kbd>D</kbd> / <kbd>G</kbd></div><div>X-Ray Overlay / Diff / Synced Grid</div>
+            <div><kbd>K</kbd> / <kbd>E</kbd> / <kbd>X</kbd></div><div>Pin A / Pair Step / Swap A↔B</div>
+            <div><kbd>M</kbd> / <kbd>I</kbd></div><div>Pin &amp; Box Mark / Pixel RGB Loupe</div>
+            <div><kbd>V</kbd> / <kbd>N</kbd> / <kbd>Del</kbd></div><div>Approve / Revise / Reject image</div>
+            <div><kbd>Ctrl+C</kbd></div><div>Copy image or Split / X-Ray composite</div>
+            <div><kbd>Ctrl+Shift+C</kbd> / <kbd>2×Click</kbd></div><div>Copy full file path (click any name)</div>
+            <div><kbd>F</kbd> / <kbd>1</kbd> / <kbd>L</kbd></div><div>Fit / 1:1 Pixels / Lock Zoom</div>
+            <div><kbd>R</kbd> / <kbd>H</kbd> / <kbd>P</kbd> / <kbd>B</kbd></div><div>Rotate / Flip / Crisp Pixels / BG</div>
+            <div><kbd>T</kbd> / <kbd>Ctrl+L</kbd> / <kbd>?</kbd></div><div>Filmstrip / Path Bar / Help</div>
+          </div>
+        </div>
+      </div>
+
       <div id="hud" class="hud" aria-live="polite"></div>
     </main>
 
     <!-- Bottom Thumbnail Filmstrip -->
     <footer id="filmstrip" class="filmstrip hidden" aria-label="Image filmstrip">
       <div id="filmstrip-meta" class="filmstrip-meta">
-        <span id="meta-active" class="meta-active"></span>
-        <span id="meta-hint" class="meta-hint">Click = A · Right-click / Shift+Click = Compare B</span>
+        <div class="meta-left">
+          <span id="meta-active" class="meta-active"></span>
+          <span id="meta-agent-note" class="meta-agent-note hidden"></span>
+        </div>
+        <div id="review-filters" class="review-filters hidden">
+          <button class="filter-chip active" data-filter="all" type="button">All</button>
+          <button class="filter-chip" data-filter="approved" type="button">✓</button>
+          <button class="filter-chip" data-filter="revise" type="button">✎</button>
+          <button class="filter-chip" data-filter="rejected" type="button">✕</button>
+          <button class="filter-chip" data-filter="marked" type="button">📍</button>
+        </div>
+        <span id="meta-hint" class="meta-hint">Click = A · Shift/Right-Click = B</span>
       </div>
       <div id="thumb-list" class="thumb-list"></div>
     </footer>
   </div>
-  <script>/*__INLINE_JS__*/</script>
+  <!--__BODY_END__--></div>
+  <script id="izv-script">/*__INLINE_JS__*/</script>
 </body>
 </html>

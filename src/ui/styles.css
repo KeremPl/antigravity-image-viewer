@@ -267,9 +267,13 @@ body {
   height: 100%;
   overflow: hidden;
   outline: none;
-  cursor: grab;
+  cursor: default;
   touch-action: none;
   contain: strict;
+}
+
+.viewport.can-pan {
+  cursor: grab;
 }
 
 .viewport.dragging {

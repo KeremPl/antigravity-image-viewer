@@ -1,20 +1,32 @@
-# Antigravity Image Viewer & Gallery
+# Antigravity Image Viewer & Visual Review Cockpit
 
-A native **MCP Apps** plugin for **Google Antigravity App (`v2.34.0+`)** that ships two complementary side-panel tools with zero host patching:
+A native **MCP Apps** plugin for **Google Antigravity App (`v2.34.0+`)** that ships two complementary side-panel tools with zero host patching and minimal token overhead (~10 tokens total):
 
-1. **Single-Click Image Zoom Viewer (`file` entrypoint):** Replaces Antigravity's built-in side-panel image preview for `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg`, `.bmp`, `.ico`, `.avif` with cursor-centered zoom, pan, 1:1 pixel inspection, rotation, flip, and background switching (`~20 KB` lightweight viewer).
-2. **0ms Image Gallery & Compare (`aux_pane` entrypoint):** A persistent side-panel gallery & comparator that stays mounted without remounting iframes, streams local images over a token-authenticated loopback server with background pre-decoding, and enables **instant 0ms `← / →` folder browsing**, **thumbnail filmstrip**, **A/B blink toggle (`Q`)**, **Side-by-Side synced zoom (`S`)**, **Split Curtain Slider (`C`)**, **View Lock (`L`)**, and **Drag & Drop / Paste**.
+1. **Single-Click Image Zoom Viewer (`file` entrypoint):** Replaces Antigravity's built-in side-panel image preview for `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg`, `.bmp`, `.ico`, `.avif` with cursor-centered zoom, pan, 1:1 pixel inspection, rotation, flip, and background switching (`~20 KB`).
+2. **0ms Image Gallery & Visual Review Cockpit (`aux_pane` entrypoint):** A persistent side-panel gallery, comparator, and two-way visual review cockpit that streams local images over a token-authenticated loopback server with background pre-decoding and zero-jump mixed-resolution sync.
 
-## Features
+## Features (v2.0)
 
-- **Native `file` viewer replacement** — single-click any image file or `file://` link for smooth zoom & pan (`5%` – `3200%`), edge-to-edge Fit, `1:1` actual pixels, rotate, flip, crisp pixel mode, and Checker/Dark/Light backgrounds.
-- **Persistent 0ms Folder Gallery (`Image Gallery` in `+` / Plugins menu or via agent)** — browse entire folders instantly like Windows Photos, navigate subfolders, paste any path, or drag & drop local images.
-- **Pro Comparison Modes:**
-  - **A/B Blink (`Q`)** — instant 0ms flip between Image A and Image B with locked zoom/pan.
-  - **Side-by-Side (`S`)** — synchronized zoom & pan across two images simultaneously (even across different resolutions).
-  - **Split Slider (`C`)** — draggable vertical curtain wipe overlaying A and B with synced zoom/pan.
-- **Smart auto-trigger rule (`rules/AGENTS.md`)** — automatically opens Image Gallery when the agent presents 2+ images, comparisons, before/after edits, or folder reviews, curating only relevant images in the right order and picking the best mode (`split` for before/after, `side` for 2-image compare, `single` for 3+ browsing) with A/B paired automatically.
-- **Theme-aware** — follows Antigravity's light/dark theme variables automatically.
+- **Pro Comparison & Diagnostic Modes:**
+  - **A/B Blink (`Q`)** — 0ms toggle between A and B with automatic mixed-resolution scale normalization (e.g. 4K vs 1K without jumping).
+  - **Side-by-Side (`S`)** — aspect-ratio-safe synchronized zoom & pan with independent per-pane auto-pixelation.
+  - **Split Curtain (`C`)** — draggable vertical wipe overlaying A and B.
+  - **X-Ray / Opacity Overlay (`O`)** — adjustable opacity (0–100%) + Alpha, **Red/Cyan Anaglyph**, and Screen blend modes.
+  - **Diff Heatmap (`D`)** — live GPU pixel-difference mode with adjustable `1×–8×` gain slider.
+  - **Synced Multi-Up Grid (`G`)** — inspect 2–9 images (turnarounds or variants) simultaneously with synced zoom & pan (`Auto`, `2×2`, `4-Up`, `3×3`).
+  - **Pixel RGB & ΔRGB Eyedropper (`I`)** — live `(x, y)` coordinates, `RGB`/`#HEX`, and A↔B color-cast delta readout.
+- **Purpose-Built Agent Pairing, Navigation & Identity:**
+  - **Agent-Paired Decks (`pairs`)** — AI agents pre-match `[{ a, b, label, mode?, overlayStyle?, focusRegion?, note? }]` so every `←`/`→` step automatically switches to the next exact A↔B Split/X-Ray/Diff pair (even across different references like Front vs Side vs Back) with dual split thumbnails and per-pair ROI focus.
+  - **Auto-Paired Mixed Sets (`items[].compareWith`)** — bind each part to its matching reference index or path while standalone summary sheets stay in `single` mode (`preferredMode: "single"`).
+  - **Pin A (`K`)** & **Pair Step (`E`)** — lock Reference A while `←`/`→` cycles B, or step consecutive flat pairs `(0,1) → (2,3)`.
+  - **Swap A ↔ B (`X`)** & **Session History (`◀ / ▶`)** to jump back to previous sets.
+  - **Smart Labels & Auto-Disambiguation** — supports `title`, `labels`, `items`, `overlayStyle`/`overlayOpacity`/`diffGain`, plus automatic shortest unique parent-folder disambiguation when filenames collide.
+  - **Append (`append: true`) & Focus Region (`focusRegion`)** — add pairs/images to the current set or open pre-zoomed to a target ROI.
+- **Two-Way User → AI Agent Feedback (0 extra model tools):**
+  - **Quick Triage Stamps** (`V` Approve, `N` Revise, `Del` Reject) + per-image short notes + filmstrip filters.
+  - **Pin & Box Visual Annotations (`M`)** — click to drop numbered pins or drag bounding boxes directly on the image with notes and exact pixel + normalized coordinates.
+  - **One-Click Attach (`updateModelContext`) or Send (`sendMessage`)** — attaches structured review verdicts, notes, annotations, or your active zoomed ROI directly to the chat.
+- **Space-Efficient Side-Panel UI:** Collapsible path bar (hidden by default on curated sets), clickable folder breadcrumbs, non-wrapping SVG toolbar, wheel-scrollable filmstrip with captions/groups, and `?` shortcuts modal.
 
 ## Supported Formats
 
@@ -34,36 +46,25 @@ git clone https://github.com/KeremPl/antigravity-image-viewer.git ~/.gemini/conf
 git clone https://github.com/KeremPl/antigravity-image-viewer.git "$env:USERPROFILE\.gemini\config\plugins\image-zoom-viewer"
 ```
 
-Antigravity discovers plugins in `~/.gemini/config/plugins/` automatically.
-- **Single-click viewer:** Click any image file or `file://` link.
-- **0ms Gallery & Compare:** Open **Image Gallery** from the side panel **`+`** menu / **Overview → Plugins**, or ask the agent to open a folder or image list in `open_image_gallery`.
-
 ## Controls & Shortcuts
 
 | Action | Control / Shortcut |
 | --- | --- |
 | Zoom in / out (cursor-centered) | Mouse wheel / Trackpad pinch / `+` `-` |
-| Pan | Click & drag, or Arrow keys |
+| Pan | Click & drag, or `Shift+Arrow` keys |
 | Toggle Fit ↔ `100%` (or `200%`) | Double-click canvas |
 | Fit to view / Actual size (`1:1`) | `F` or `0` / `1` |
-| Rotate 90° CW / CCW | `R` / `Shift+R` |
-| Flip horizontal | `H` |
-| Crisp pixel mode (`Auto` / `Crisp` / `Smooth`) | `P` |
-| Background (`Checker` / `Dark` / `Light`) | `B` |
-| **Gallery:** 0ms Prev / Next image | `←` / `→` (in Fit) or `[` / `]` or `PageUp` / `PageDown` |
-| **Gallery:** Assign Compare B | Right-click or `Shift+Click` thumbnail (or hover **Set B**) |
-| **Gallery:** A/B Blink Toggle | `Q` |
-| **Gallery:** Side-by-Side Synced Compare | `S` |
-| **Gallery:** Split Curtain Slider Compare | `C` |
-| **Gallery:** Lock zoom & pan across switches | `L` |
-| **Gallery:** Toggle bottom filmstrip | `T` |
-
-## Requirements & Notes
-
-- Requires **Antigravity App `v2.34.0+`**.
-- The single-click `file` viewer uses Antigravity's `antigravity-file://` reader (**10 MiB** host limit).
-- The `Image Gallery` (`aux_pane`) streams allowlisted local images directly over `127.0.0.1` with a per-session random token (no 10 MiB cap, with automatic MCP fallback).
-- Update-safe: lives entirely in your user plugins folder without modifying Antigravity binaries.
+| 0ms Prev / Next (or Cycle B / Pair) | `←` / `→`, `[` / `]`, or `PageUp` / `PageDown` |
+| Assign Compare B | Right-click or `Shift+Click` thumbnail (or hover **Set B**) |
+| A/B Blink / Side / Split | `Q` / `S` / `C` |
+| X-Ray Overlay / Diff / Synced Grid | `O` / `D` / `G` |
+| Pin A / Pair Step / Swap A↔B | `K` / `E` / `X` |
+| Pin & Box Mark / Pixel RGB Eyedropper | `M` / `I` |
+| Approve / Revise / Reject | `V` / `N` / `Delete` |
+| Copy raw image or Split / X-Ray / Diff composite | `Ctrl+C` (or toolbar / badge copy button) |
+| Copy full file path | Double-click any filename/badge, or `Ctrl+Shift+C` |
+| Lock zoom / Rotate / Flip / Pixels / BG | `L` / `R` / `H` / `P` / `B` |
+| Toggle filmstrip / Path bar / Shortcuts | `T` / `Ctrl+L` / `?` |
 
 ## Development
 
