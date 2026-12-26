@@ -99,8 +99,14 @@ type CachedCanvas = {
   h: number;
 };
 
-const MAX_SAMPLER_CACHE = 8;
+const MAX_SAMPLER_CACHE = 4;
 const samplerCache = new Map<string, CachedCanvas>();
+
+function releaseCanvas(entry?: CachedCanvas) {
+  if (!entry) return;
+  entry.canvas.width = 0;
+  entry.canvas.height = 0;
+}
 
 function toHex(n: number): string {
   return n.toString(16).padStart(2, "0").toUpperCase();
@@ -140,7 +146,10 @@ export function sampleImagePixel(
       samplerCache.set(key, entry);
       if (samplerCache.size > MAX_SAMPLER_CACHE) {
         const oldest = samplerCache.keys().next().value;
-        if (oldest) samplerCache.delete(oldest);
+        if (oldest) {
+          releaseCanvas(samplerCache.get(oldest));
+          samplerCache.delete(oldest);
+        }
       }
     } catch {
       return null;
@@ -166,6 +175,9 @@ export function sampleImagePixel(
 }
 
 export function clearSamplerCache() {
+  for (const entry of samplerCache.values()) {
+    releaseCanvas(entry);
+  }
   samplerCache.clear();
 }
 

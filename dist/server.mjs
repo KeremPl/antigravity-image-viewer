@@ -36719,21 +36719,194 @@ var naturalSort = new Intl.Collator(void 0, {
 });
 var SERVER_TOKEN = randomBytes(24).toString("hex");
 var SESSION_ID = randomBytes(8).toString("hex");
+var DEFAULT_SCOPE_ID = "default";
+var MAX_SCOPES = 128;
+var MAX_AVAILABLE_SCOPES_IN_PAYLOAD = 20;
+var MAX_IMAGE_IDS = 2e4;
+var MAX_REVIEWS = 4e3;
+var WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 var idToPath = /* @__PURE__ */ new Map();
 var pathToId = /* @__PURE__ */ new Map();
-var recentDirs = [];
 var reviewsByPath = /* @__PURE__ */ new Map();
-var historyStack = [];
-var historyCursor = -1;
+var scopes = /* @__PURE__ */ new Map();
+var sseClientsByScope = /* @__PURE__ */ new Map();
+var wsClientsByScope = /* @__PURE__ */ new Map();
+var lastActiveScopeId = DEFAULT_SCOPE_ID;
 var nextImageId = 1;
 var nextHistoryId = 1;
 var localOrigin = "";
+var eventsOrigin = "";
+var eventsWsOrigin = "";
+function normalizeScopeId(raw) {
+  if (typeof raw !== "string") return "";
+  const s = raw.trim();
+  if (!s) return "";
+  return s.slice(0, 128);
+}
+function resolveScopeId(args, extra) {
+  const fromArgs = normalizeScopeId(args?.conversationId) || normalizeScopeId(args?.scope);
+  if (fromArgs) return { scopeId: fromArgs, explicit: true };
+  const meta3 = extra?._meta || extra?.requestInfo?.headers || null;
+  const fromMeta = normalizeScopeId(meta3?.conversationId) || normalizeScopeId(meta3?.["com.google.antigravity/conversationId"]) || normalizeScopeId(meta3?.sessionId);
+  if (fromMeta) return { scopeId: fromMeta, explicit: true };
+  return { scopeId: "", explicit: false };
+}
+function createScopeBucket(scopeId) {
+  return {
+    id: scopeId,
+    historyStack: [],
+    historyCursor: -1,
+    recentDirs: [],
+    revision: 0,
+    updatedAt: Date.now(),
+    latestTitle: "Image Gallery",
+    latestCount: 0,
+    latestMode: "single",
+    latestPayload: null
+  };
+}
+function getOrCreateScope(scopeId) {
+  const key = normalizeScopeId(scopeId) || DEFAULT_SCOPE_ID;
+  let bucket = scopes.get(key);
+  if (!bucket) {
+    bucket = createScopeBucket(key);
+    scopes.set(key, bucket);
+    if (scopes.size > MAX_SCOPES) {
+      let oldestKey = "";
+      let oldestTs = Infinity;
+      for (const [k, b] of scopes.entries()) {
+        if (k === key || k === DEFAULT_SCOPE_ID) continue;
+        const hasClients = (sseClientsByScope.get(k)?.size || 0) > 0 || (wsClientsByScope.get(k)?.size || 0) > 0;
+        if (hasClients) continue;
+        if (b.updatedAt < oldestTs) {
+          oldestTs = b.updatedAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey) scopes.delete(oldestKey);
+    }
+  }
+  return bucket;
+}
+function shortScopeLabel(scopeId) {
+  if (!scopeId || scopeId === DEFAULT_SCOPE_ID) return "default";
+  return scopeId.length > 8 ? scopeId.slice(0, 8) : scopeId;
+}
+function listAvailableScopes(currentScopeId) {
+  const list = [];
+  for (const b of scopes.values()) {
+    if (b.historyStack.length === 0 && b.id !== currentScopeId) continue;
+    const snap = b.historyCursor >= 0 ? b.historyStack[b.historyCursor] : b.historyStack[b.historyStack.length - 1];
+    list.push({
+      scopeId: b.id,
+      shortId: shortScopeLabel(b.id),
+      title: snap?.title || b.latestTitle || "Image Gallery",
+      count: snap?.count ?? b.latestCount ?? 0,
+      mode: snap?.mode || b.latestMode || "single",
+      updatedAt: b.updatedAt,
+      historyCount: b.historyStack.length,
+      isCurrent: b.id === currentScopeId
+    });
+  }
+  list.sort((a, b) => b.updatedAt - a.updatedAt);
+  if (list.length <= MAX_AVAILABLE_SCOPES_IN_PAYLOAD) return list;
+  const top = list.slice(0, MAX_AVAILABLE_SCOPES_IN_PAYLOAD);
+  if (currentScopeId && !top.some((s) => s.scopeId === currentScopeId)) {
+    const cur = list.find((s) => s.scopeId === currentScopeId);
+    if (cur) top[top.length - 1] = cur;
+  }
+  return top;
+}
+function getEventsUrl() {
+  return eventsOrigin ? `${eventsOrigin}/events?t=${SERVER_TOKEN}` : "";
+}
+function getWsUrl() {
+  return eventsWsOrigin ? `${eventsWsOrigin}/ws?t=${SERVER_TOKEN}` : "";
+}
+function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 128 | opcode & 15;
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 128 | opcode & 15;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 128 | opcode & 15;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return len > 0 ? Buffer.concat([header, payload]) : header;
+}
+function sendWsJson(socket, obj) {
+  const payload = Buffer.from(JSON.stringify(obj), "utf-8");
+  socket.write(encodeWsFrame(1, payload));
+}
+function broadcastScopeUpdate(bucket, uiHash) {
+  const msg = {
+    type: "update",
+    scopeId: bucket.id,
+    revision: bucket.revision,
+    uiHash: uiHash || "",
+    title: bucket.latestTitle,
+    count: bucket.latestCount,
+    updatedAt: bucket.updatedAt
+  };
+  const wsClients = wsClientsByScope.get(bucket.id);
+  if (wsClients && wsClients.size > 0) {
+    const frame = encodeWsFrame(1, Buffer.from(JSON.stringify(msg), "utf-8"));
+    for (const client of [...wsClients]) {
+      try {
+        client.socket.write(frame);
+      } catch {
+        clearInterval(client.heartbeat);
+        wsClients.delete(client);
+        client.socket.destroy();
+      }
+    }
+    if (wsClients.size === 0) wsClientsByScope.delete(bucket.id);
+  }
+  const sseClients = sseClientsByScope.get(bucket.id);
+  if (sseClients && sseClients.size > 0) {
+    const chunk = `event: update
+data: ${JSON.stringify(msg)}
+
+`;
+    for (const client of [...sseClients]) {
+      try {
+        client.res.write(chunk);
+      } catch {
+        clearInterval(client.heartbeat);
+        sseClients.delete(client);
+      }
+    }
+    if (sseClients.size === 0) sseClientsByScope.delete(bucket.id);
+  }
+}
 function registerAllowedImagePath(absPath) {
   const existing = pathToId.get(absPath);
-  if (existing) return existing;
+  if (existing) {
+    pathToId.delete(absPath);
+    pathToId.set(absPath, existing);
+    idToPath.delete(existing);
+    idToPath.set(existing, absPath);
+    return existing;
+  }
   const id = `g${nextImageId++}`;
   pathToId.set(absPath, id);
   idToPath.set(id, absPath);
+  while (idToPath.size > MAX_IMAGE_IDS) {
+    const oldestId = idToPath.keys().next().value;
+    if (!oldestId) break;
+    const oldestPath = idToPath.get(oldestId);
+    idToPath.delete(oldestId);
+    if (oldestPath) pathToId.delete(oldestPath);
+  }
   return id;
 }
 function buildImageUrl(id, version2) {
@@ -36741,12 +36914,12 @@ function buildImageUrl(id, version2) {
   const base = `${localOrigin}/img?t=${SERVER_TOKEN}&id=${id}`;
   return version2 !== void 0 ? `${base}&v=${version2}` : base;
 }
-function rememberDir(dirPath) {
+function rememberDir(bucket, dirPath) {
   const normalized = resolve(dirPath);
-  const idx = recentDirs.indexOf(normalized);
-  if (idx >= 0) recentDirs.splice(idx, 1);
-  recentDirs.unshift(normalized);
-  if (recentDirs.length > 8) recentDirs.length = 8;
+  const idx = bucket.recentDirs.indexOf(normalized);
+  if (idx >= 0) bucket.recentDirs.splice(idx, 1);
+  bucket.recentDirs.unshift(normalized);
+  if (bucket.recentDirs.length > 8) bucket.recentDirs.length = 8;
 }
 function pathKey(p) {
   return process.platform === "win32" ? p.toLowerCase() : p;
@@ -36880,11 +37053,16 @@ function applyDisambiguatedNames(items) {
     }
   }
 }
-function getHistoryMeta() {
+function getHistoryMeta(bucket) {
   return {
-    historyIndex: historyCursor,
-    historyCount: historyStack.length,
-    historyList: historyStack.map((h, idx) => ({
+    scopeId: bucket.id,
+    revision: bucket.revision,
+    wsUrl: getWsUrl(),
+    eventsUrl: getEventsUrl(),
+    availableScopes: listAvailableScopes(bucket.id),
+    historyIndex: bucket.historyCursor,
+    historyCount: bucket.historyStack.length,
+    historyList: bucket.historyStack.map((h, idx) => ({
       index: idx,
       id: h.id,
       title: h.title,
@@ -36893,21 +37071,25 @@ function getHistoryMeta() {
     }))
   };
 }
-function pushHistorySnapshot(snapshot) {
-  if (historyCursor >= 0 && historyCursor < historyStack.length - 1) {
-    historyStack.splice(historyCursor + 1);
+function pushHistorySnapshot(bucket, snapshot) {
+  if (bucket.historyCursor >= 0 && bucket.historyCursor < bucket.historyStack.length - 1) {
+    bucket.historyStack.splice(bucket.historyCursor + 1);
   }
-  const prev = historyStack[historyStack.length - 1];
+  const prev = bucket.historyStack[bucket.historyStack.length - 1];
   if (prev && prev.signature === snapshot.signature) {
-    historyStack[historyStack.length - 1] = { ...prev, ...snapshot, id: prev.id };
-    historyCursor = historyStack.length - 1;
-    return;
+    bucket.historyStack[bucket.historyStack.length - 1] = { ...prev, ...snapshot, id: prev.id };
+    bucket.historyCursor = bucket.historyStack.length - 1;
+  } else {
+    bucket.historyStack.push(snapshot);
+    if (bucket.historyStack.length > MAX_HISTORY_ENTRIES) {
+      bucket.historyStack.shift();
+    }
+    bucket.historyCursor = bucket.historyStack.length - 1;
   }
-  historyStack.push(snapshot);
-  if (historyStack.length > MAX_HISTORY_ENTRIES) {
-    historyStack.shift();
-  }
-  historyCursor = historyStack.length - 1;
+  bucket.latestTitle = snapshot.title || bucket.latestTitle;
+  bucket.latestCount = snapshot.count ?? bucket.latestCount;
+  bucket.latestMode = snapshot.mode || bucket.latestMode;
+  bucket.updatedAt = Date.now();
 }
 function serializeReviewsForPaths(paths) {
   const out = {};
@@ -36998,6 +37180,170 @@ function startLocalImageServer() {
     });
   });
 }
+function startLocalEventsServer() {
+  return new Promise((resolveStart) => {
+    const sseServer = createServer((req, res) => {
+      try {
+        if (req.method === "OPTIONS") {
+          res.writeHead(204, {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS"
+          });
+          res.end();
+          return;
+        }
+        if (req.method !== "GET") {
+          res.writeHead(405);
+          res.end();
+          return;
+        }
+        const url2 = new URL(req.url || "/", "http://127.0.0.1");
+        if (url2.pathname !== "/events") {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const token = url2.searchParams.get("t");
+        if (token !== SERVER_TOKEN) {
+          res.writeHead(403);
+          res.end();
+          return;
+        }
+        const scopeId = normalizeScopeId(url2.searchParams.get("scope")) || DEFAULT_SCOPE_ID;
+        const bucket = getOrCreateScope(scopeId);
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+          "Cross-Origin-Resource-Policy": "cross-origin",
+          "Access-Control-Allow-Origin": "*"
+        });
+        res.flushHeaders?.();
+        const hello = JSON.stringify({
+          scopeId: bucket.id,
+          revision: bucket.revision,
+          updatedAt: bucket.updatedAt
+        });
+        res.write(`event: hello
+data: ${hello}
+
+`);
+        let clients = sseClientsByScope.get(bucket.id);
+        if (!clients) {
+          clients = /* @__PURE__ */ new Set();
+          sseClientsByScope.set(bucket.id, clients);
+        }
+        const heartbeat = setInterval(() => {
+          try {
+            res.write(": ping\n\n");
+          } catch {
+            clearInterval(heartbeat);
+            clients.delete(entry);
+          }
+        }, 25e3);
+        heartbeat.unref?.();
+        const entry = { res, heartbeat };
+        clients.add(entry);
+        const cleanup = () => {
+          clearInterval(heartbeat);
+          clients.delete(entry);
+          if (clients.size === 0) sseClientsByScope.delete(bucket.id);
+        };
+        req.on("close", cleanup);
+        res.on("error", cleanup);
+      } catch {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      }
+    });
+    sseServer.on("upgrade", (req, socket) => {
+      try {
+        const url2 = new URL(req.url || "/", "http://127.0.0.1");
+        const upgradeHdr = String(req.headers.upgrade || "").toLowerCase();
+        const wsKey = req.headers["sec-websocket-key"];
+        const token = url2.searchParams.get("t");
+        if (url2.pathname !== "/ws" || upgradeHdr !== "websocket" || typeof wsKey !== "string" || !wsKey || token !== SERVER_TOKEN) {
+          socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const accept = createHash("sha1").update(wsKey + WS_MAGIC_GUID).digest("base64");
+        socket.write(
+          `HTTP/1.1 101 Switching Protocols\r
+Upgrade: websocket\r
+Connection: Upgrade\r
+Sec-WebSocket-Accept: ${accept}\r
+\r
+`
+        );
+        socket.setNoDelay?.(true);
+        const scopeId = normalizeScopeId(url2.searchParams.get("scope")) || DEFAULT_SCOPE_ID;
+        const bucket = getOrCreateScope(scopeId);
+        let clients = wsClientsByScope.get(bucket.id);
+        if (!clients) {
+          clients = /* @__PURE__ */ new Set();
+          wsClientsByScope.set(bucket.id, clients);
+        }
+        const heartbeat = setInterval(() => {
+          try {
+            socket.write(encodeWsFrame(9));
+          } catch {
+            cleanup();
+          }
+        }, 25e3);
+        heartbeat.unref?.();
+        const entry = { socket, heartbeat };
+        clients.add(entry);
+        const cleanup = () => {
+          clearInterval(heartbeat);
+          clients.delete(entry);
+          if (clients.size === 0) wsClientsByScope.delete(bucket.id);
+        };
+        socket.on("data", (buf) => {
+          if (!buf || buf.length < 2) return;
+          const opcode = buf[0] & 15;
+          if (opcode === 8) {
+            try {
+              socket.write(encodeWsFrame(8));
+            } catch {
+            }
+            socket.end();
+            cleanup();
+          } else if (opcode === 9) {
+            try {
+              socket.write(encodeWsFrame(10));
+            } catch {
+            }
+          }
+        });
+        socket.on("close", cleanup);
+        socket.on("error", cleanup);
+        sendWsJson(socket, {
+          type: "hello",
+          scopeId: bucket.id,
+          revision: bucket.revision,
+          updatedAt: bucket.updatedAt
+        });
+      } catch {
+        socket.destroy();
+      }
+    });
+    sseServer.on("error", () => {
+      eventsOrigin = "";
+      eventsWsOrigin = "";
+      resolveStart("");
+    });
+    sseServer.listen(0, "127.0.0.1", () => {
+      const addr = sseServer.address();
+      if (addr && typeof addr === "object") {
+        eventsOrigin = `http://127.0.0.1:${addr.port}`;
+        eventsWsOrigin = `ws://127.0.0.1:${addr.port}`;
+      }
+      resolveStart(eventsOrigin);
+    });
+  });
+}
 function normalizeUserPath(raw) {
   if (typeof raw !== "string") return "";
   let s = raw.trim();
@@ -37020,10 +37366,10 @@ function normalizeUserPath(raw) {
   }
   return resolve(s);
 }
-async function getQuickPlaces() {
+async function getQuickPlaces(bucket) {
   const home = homedir();
   const candidates = [
-    ...recentDirs.map((p) => ({ label: basename(p) || p, path: p, recent: true })),
+    ...(bucket?.recentDirs || []).map((p) => ({ label: basename(p) || p, path: p, recent: true })),
     { label: "Pictures", path: join(home, "Pictures"), recent: false },
     { label: "Downloads", path: join(home, "Downloads"), recent: false },
     { label: "Desktop", path: join(home, "Desktop"), recent: false }
@@ -37178,6 +37524,68 @@ function inferDefaultTitle(paths, isCustomSet, directory, isPairDeck = false) {
   const rootName = common.length > 0 ? common[common.length - 1] : isPairDeck ? "Comparison Deck" : "Curated Set";
   return `${rootName}${suffix}`;
 }
+function buildSnapshotBrowseArgs(snap) {
+  const commonArgs = {
+    title: snap.title,
+    activeIndex: snap.activeIndex,
+    compareIndex: snap.compareIndex >= 0 ? snap.compareIndex : void 0,
+    mode: snap.mode,
+    overlayStyle: snap.overlayStyle,
+    overlayOpacity: snap.overlayOpacity,
+    diffGain: snap.diffGain,
+    pinA: snap.pinA,
+    pairMode: snap.pairMode,
+    focusRegion: snap.focusRegion
+  };
+  if (snap.isPairDeck) {
+    return {
+      ...commonArgs,
+      pairs: snap.pairSpecs,
+      ...snap.itemSpecs?.length ? {
+        items: snap.itemSpecs.map((s) => ({
+          path: s.rawPath,
+          ...s.label ? { label: s.label } : {},
+          ...s.group ? { group: s.group } : {},
+          ...s.note ? { note: s.note } : {},
+          ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
+          ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
+        }))
+      } : {}
+    };
+  }
+  if (snap.isCustomSet) {
+    return {
+      ...commonArgs,
+      items: snap.itemSpecs.map((s) => ({
+        path: s.rawPath,
+        ...s.label ? { label: s.label } : {},
+        ...s.group ? { group: s.group } : {},
+        ...s.note ? { note: s.note } : {},
+        ...s.compareWith !== void 0 ? { compareWith: s.compareWith } : {},
+        ...s.compareLabel ? { compareLabel: s.compareLabel } : {},
+        ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
+        ...s.overlayStyle ? { overlayStyle: s.overlayStyle } : {},
+        ...s.overlayOpacity !== void 0 ? { overlayOpacity: s.overlayOpacity } : {},
+        ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
+      }))
+    };
+  }
+  return { ...commonArgs, path: snap.directory };
+}
+function collectPayloadPaths(payload) {
+  if (!payload) return [];
+  if (payload.isPairDeck && Array.isArray(payload.pairSlides)) {
+    return payload.pairSlides.flatMap(
+      (s) => [s.a?.path, s.b?.path].filter((p) => typeof p === "string" && p)
+    );
+  }
+  if (Array.isArray(payload.items)) {
+    return payload.items.flatMap(
+      (it) => [it.path, it.pairedRef?.path].filter((p) => typeof p === "string" && p)
+    );
+  }
+  return [];
+}
 async function buildGalleryPayload({
   title: rawTitle,
   path: rawPath,
@@ -37195,17 +37603,56 @@ async function buildGalleryPayload({
   pairMode,
   append,
   focusRegion: rawFocusRegion
-}, { recordHistory = true } = {}) {
-  const quickPlaces = await getQuickPlaces();
+}, {
+  recordHistory = true,
+  scopeId: rawScopeId = "",
+  explicitScope = false,
+  notifySubscribers = false
+} = {}) {
   const focusRegion = sanitizeFocusRegion(rawFocusRegion);
   const overlayStyle = typeof rawOverlayStyle === "string" && OVERLAY_STYLES.includes(rawOverlayStyle) ? rawOverlayStyle : void 0;
   const overlayOpacity = sanitizeOpacity(rawOverlayOpacity);
   const diffGain = sanitizeDiffGain(rawDiffGain);
   let pairSpecs = normalizePairSpecs(rawPairs);
   let specs = normalizeRawSpecs(rawPaths, rawLabels, rawItems);
+  const hasExplicitInput = pairSpecs.length > 0 || specs.length > 0 || Boolean(rawPath);
+  let resolvedScopeId = normalizeScopeId(rawScopeId);
+  if (!resolvedScopeId) {
+    if (!hasExplicitInput && lastActiveScopeId && scopes.has(lastActiveScopeId)) {
+      resolvedScopeId = lastActiveScopeId;
+    } else {
+      resolvedScopeId = DEFAULT_SCOPE_ID;
+    }
+  }
+  const bucket = getOrCreateScope(resolvedScopeId);
+  const scopePinned = Boolean(explicitScope || hasExplicitInput);
+  const quickPlaces = await getQuickPlaces(bucket);
+  const finalizeMutation = (payload, uiHash2) => {
+    if (recordHistory) {
+      bucket.revision += 1;
+      bucket.updatedAt = Date.now();
+      bucket.latestTitle = payload.title || bucket.latestTitle;
+      bucket.latestCount = payload.isPairDeck ? payload.pairSlides?.length || 0 : payload.items?.length || 0;
+      bucket.latestMode = payload.mode || bucket.latestMode;
+      lastActiveScopeId = bucket.id;
+    }
+    const enriched = {
+      ...payload,
+      scopePinned,
+      ...getHistoryMeta(bucket)
+    };
+    if (recordHistory) {
+      const { availableScopes: _omitScopes, quickPlaces: _omitQuick, ...leanPayload } = enriched;
+      bucket.latestPayload = leanPayload;
+      if (notifySubscribers) {
+        broadcastScopeUpdate(bucket, uiHash2);
+      }
+    }
+    return enriched;
+  };
   let baseSnapshot = null;
-  if (append && historyCursor >= 0 && historyStack[historyCursor]) {
-    baseSnapshot = historyStack[historyCursor];
+  if (append && bucket.historyCursor >= 0 && bucket.historyStack[bucket.historyCursor]) {
+    baseSnapshot = bucket.historyStack[bucket.historyCursor];
     if (pairSpecs.length > 0 && baseSnapshot.isPairDeck) {
       const existing = baseSnapshot.pairSpecs || [];
       const seen = new Set(
@@ -37318,7 +37765,7 @@ async function buildGalleryPayload({
       ...s.note ? { note: s.note } : {}
     }));
     const commonDir = pairSlides.length > 0 ? dirname(pairSlides[0].b.path) : "";
-    if (commonDir) rememberDir(commonDir);
+    if (commonDir) rememberDir(bucket, commonDir);
     const firstSlide = pairSlides[0];
     const effectiveMode2 = mode && mode !== "single" ? mode : firstSlide?.mode || (baseSnapshot?.mode && baseSnapshot.mode !== "single" ? baseSnapshot.mode : firstSlide?.a ? "split" : "single");
     const idx2 = typeof activeIndex === "number" && activeIndex >= 0 && activeIndex < pairSlides.length ? activeIndex : append && baseSnapshot && pairSlides.length > (baseSnapshot.count || 0) ? pairSlides.length - 1 : 0;
@@ -37330,7 +37777,7 @@ async function buildGalleryPayload({
     );
     if (recordHistory && pairSlides.length > 0) {
       const sig = `pairs:${title2}:${validPairSpecs.map((p) => `${p.a}::${p.b}`).join("|")}|ext:${validStandaloneSpecs.map((s) => s.rawPath).join("|")}`;
-      pushHistorySnapshot({
+      pushHistorySnapshot(bucket, {
         id: `h${nextHistoryId++}`,
         signature: sig,
         title: title2,
@@ -37353,32 +37800,34 @@ async function buildGalleryPayload({
     }
     const reviewPaths = pairSlides.flatMap((s) => s.a ? [s.a.path, s.b.path] : [s.b.path]);
     const uiHash2 = await getGalleryUiHash();
-    return {
-      ok: true,
-      sessionId: SESSION_ID,
-      uiHash: uiHash2,
-      title: title2,
-      directory: commonDir,
-      parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
-      subdirs: [],
-      items: bItems,
-      pairSlides,
-      isPairDeck: true,
-      skipped,
-      activeIndex: idx2,
-      compareIndex: -1,
-      mode: effectiveMode2,
-      ...overlayStyle ? { overlayStyle } : {},
-      ...overlayOpacity !== void 0 ? { overlayOpacity } : {},
-      ...diffGain !== void 0 ? { diffGain } : {},
-      pinA: false,
-      pairMode: false,
-      ...focusRegion ? { focusRegion } : {},
-      reviews: serializeReviewsForPaths(reviewPaths),
-      quickPlaces: await getQuickPlaces(),
-      isCustomSet: true,
-      ...getHistoryMeta()
-    };
+    return finalizeMutation(
+      {
+        ok: true,
+        sessionId: SESSION_ID,
+        uiHash: uiHash2,
+        title: title2,
+        directory: commonDir,
+        parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
+        subdirs: [],
+        items: bItems,
+        pairSlides,
+        isPairDeck: true,
+        skipped,
+        activeIndex: idx2,
+        compareIndex: -1,
+        mode: effectiveMode2,
+        ...overlayStyle ? { overlayStyle } : {},
+        ...overlayOpacity !== void 0 ? { overlayOpacity } : {},
+        ...diffGain !== void 0 ? { diffGain } : {},
+        pinA: false,
+        pairMode: false,
+        ...focusRegion ? { focusRegion } : {},
+        reviews: serializeReviewsForPaths(reviewPaths),
+        quickPlaces: await getQuickPlaces(bucket),
+        isCustomSet: true
+      },
+      uiHash2
+    );
   }
   if (specs.length > 0) {
     const items2 = [];
@@ -37436,7 +37885,7 @@ async function buildGalleryPayload({
     }
     applyDisambiguatedNames([...items2, ...externalRefs]);
     const commonDir = items2.length > 0 ? dirname(items2[0].path) : "";
-    if (commonDir) rememberDir(commonDir);
+    if (commonDir) rememberDir(bucket, commonDir);
     const hasCompareBindings = items2.some(
       (it) => typeof it.compareWithIndex === "number" || Boolean(it.pairedRef)
     );
@@ -37465,7 +37914,7 @@ async function buildGalleryPayload({
     );
     if (recordHistory && items2.length > 0) {
       const sig = `custom:${title2}:${validSpecs.map((s) => s.rawPath).join("|")}`;
-      pushHistorySnapshot({
+      pushHistorySnapshot(bucket, {
         id: `h${nextHistoryId++}`,
         signature: sig,
         title: title2,
@@ -37487,85 +37936,52 @@ async function buildGalleryPayload({
       });
     }
     const uiHash2 = await getGalleryUiHash();
-    return {
-      ok: true,
-      sessionId: SESSION_ID,
-      uiHash: uiHash2,
-      title: title2,
-      directory: commonDir,
-      parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
-      subdirs: [],
-      items: items2,
-      isPairDeck: false,
-      skipped,
-      activeIndex: idx2,
-      compareIndex: cmpIdx2,
-      mode: effectiveMode2,
-      ...overlayStyle ? { overlayStyle } : {},
-      ...overlayOpacity !== void 0 ? { overlayOpacity } : {},
-      ...diffGain !== void 0 ? { diffGain } : {},
-      pinA: effectivePinA,
-      pairMode: effectivePairMode,
-      ...focusRegion ? { focusRegion } : {},
-      reviews: serializeReviewsForPaths(items2.map((it) => it.path)),
-      quickPlaces: await getQuickPlaces(),
-      isCustomSet: true,
-      ...getHistoryMeta()
-    };
-  }
-  if (!rawPath && historyCursor >= 0 && historyStack[historyCursor]) {
-    const snap = historyStack[historyCursor];
-    const commonArgs = {
-      title: snap.title,
-      activeIndex: snap.activeIndex,
-      compareIndex: snap.compareIndex >= 0 ? snap.compareIndex : void 0,
-      mode: snap.mode,
-      overlayStyle: snap.overlayStyle,
-      overlayOpacity: snap.overlayOpacity,
-      diffGain: snap.diffGain,
-      pinA: snap.pinA,
-      pairMode: snap.pairMode,
-      focusRegion: snap.focusRegion
-    };
-    return buildGalleryPayload(
-      snap.isPairDeck ? {
-        ...commonArgs,
-        pairs: snap.pairSpecs,
-        ...snap.itemSpecs?.length ? {
-          items: snap.itemSpecs.map((s) => ({
-            path: s.rawPath,
-            ...s.label ? { label: s.label } : {},
-            ...s.group ? { group: s.group } : {},
-            ...s.note ? { note: s.note } : {},
-            ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
-            ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
-          }))
-        } : {}
-      } : snap.isCustomSet ? {
-        ...commonArgs,
-        items: snap.itemSpecs.map((s) => ({
-          path: s.rawPath,
-          ...s.label ? { label: s.label } : {},
-          ...s.group ? { group: s.group } : {},
-          ...s.note ? { note: s.note } : {},
-          ...s.compareWith !== void 0 ? { compareWith: s.compareWith } : {},
-          ...s.compareLabel ? { compareLabel: s.compareLabel } : {},
-          ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
-          ...s.overlayStyle ? { overlayStyle: s.overlayStyle } : {},
-          ...s.overlayOpacity !== void 0 ? { overlayOpacity: s.overlayOpacity } : {},
-          ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
-        }))
-      } : { ...commonArgs, path: snap.directory },
-      { recordHistory: false }
+    return finalizeMutation(
+      {
+        ok: true,
+        sessionId: SESSION_ID,
+        uiHash: uiHash2,
+        title: title2,
+        directory: commonDir,
+        parentDir: commonDir && dirname(commonDir) !== commonDir ? dirname(commonDir) : "",
+        subdirs: [],
+        items: items2,
+        isPairDeck: false,
+        skipped,
+        activeIndex: idx2,
+        compareIndex: cmpIdx2,
+        mode: effectiveMode2,
+        ...overlayStyle ? { overlayStyle } : {},
+        ...overlayOpacity !== void 0 ? { overlayOpacity } : {},
+        ...diffGain !== void 0 ? { diffGain } : {},
+        pinA: effectivePinA,
+        pairMode: effectivePairMode,
+        ...focusRegion ? { focusRegion } : {},
+        reviews: serializeReviewsForPaths(items2.map((it) => it.path)),
+        quickPlaces: await getQuickPlaces(bucket),
+        isCustomSet: true
+      },
+      uiHash2
     );
   }
+  if (!rawPath && bucket.historyCursor >= 0 && bucket.historyStack[bucket.historyCursor]) {
+    const snap = bucket.historyStack[bucket.historyCursor];
+    const restored = await buildGalleryPayload(buildSnapshotBrowseArgs(snap), {
+      recordHistory: false,
+      scopeId: bucket.id,
+      explicitScope,
+      notifySubscribers: false
+    });
+    return { ...restored, scopePinned: Boolean(explicitScope) };
+  }
   const uiHash = await getGalleryUiHash();
-  const targetPath = rawPath ? normalizeUserPath(rawPath) : recentDirs[0] || "";
+  const targetPath = rawPath ? normalizeUserPath(rawPath) : bucket.recentDirs[0] || "";
   if (!targetPath) {
     return {
       ok: true,
       sessionId: SESSION_ID,
       uiHash,
+      scopePinned,
       title: "Image Gallery",
       directory: "",
       parentDir: "",
@@ -37581,7 +37997,7 @@ async function buildGalleryPayload({
       reviews: {},
       quickPlaces,
       isCustomSet: false,
-      ...getHistoryMeta()
+      ...getHistoryMeta(bucket)
     };
   }
   let targetStat;
@@ -37592,6 +38008,7 @@ async function buildGalleryPayload({
       ok: false,
       sessionId: SESSION_ID,
       uiHash,
+      scopePinned,
       title: "Image Gallery",
       error: `Path not found: ${targetPath}`,
       directory: "",
@@ -37608,12 +38025,12 @@ async function buildGalleryPayload({
       reviews: {},
       quickPlaces,
       isCustomSet: false,
-      ...getHistoryMeta()
+      ...getHistoryMeta(bucket)
     };
   }
   const dirPath = targetStat.isFile() ? dirname(targetPath) : targetPath;
   const focusName = targetStat.isFile() ? basename(targetPath) : "";
-  rememberDir(dirPath);
+  rememberDir(bucket, dirPath);
   const entries = await readdir(dirPath, { withFileTypes: true });
   const imageNames = [];
   const subdirs = [];
@@ -37664,7 +38081,7 @@ async function buildGalleryPayload({
   const title = typeof rawTitle === "string" && rawTitle.trim() || inferDefaultTitle([], false, dirPath);
   const effectiveMode = mode || "single";
   if (recordHistory && items.length > 0) {
-    pushHistorySnapshot({
+    pushHistorySnapshot(bucket, {
       id: `h${nextHistoryId++}`,
       signature: `dir:${pathKey(dirPath)}`,
       title,
@@ -37685,32 +38102,34 @@ async function buildGalleryPayload({
       focusRegion
     });
   }
-  return {
-    ok: true,
-    sessionId: SESSION_ID,
-    uiHash,
-    title,
-    directory: dirPath,
-    parentDir: parentDir !== dirPath ? parentDir : "",
-    subdirs: subdirs.slice(0, 60),
-    items,
-    isPairDeck: false,
-    skipped: [],
-    totalImages: imageNames.length,
-    activeIndex: idx,
-    compareIndex: cmpIdx,
-    mode: effectiveMode,
-    ...overlayStyle ? { overlayStyle } : {},
-    ...overlayOpacity !== void 0 ? { overlayOpacity } : {},
-    ...diffGain !== void 0 ? { diffGain } : {},
-    pinA: Boolean(pinA),
-    pairMode: Boolean(pairMode),
-    ...focusRegion ? { focusRegion } : {},
-    reviews: serializeReviewsForPaths(items.map((it) => it.path)),
-    quickPlaces: await getQuickPlaces(),
-    isCustomSet: false,
-    ...getHistoryMeta()
-  };
+  return finalizeMutation(
+    {
+      ok: true,
+      sessionId: SESSION_ID,
+      uiHash,
+      title,
+      directory: dirPath,
+      parentDir: parentDir !== dirPath ? parentDir : "",
+      subdirs: subdirs.slice(0, 60),
+      items,
+      isPairDeck: false,
+      skipped: [],
+      totalImages: imageNames.length,
+      activeIndex: idx,
+      compareIndex: cmpIdx,
+      mode: effectiveMode,
+      ...overlayStyle ? { overlayStyle } : {},
+      ...overlayOpacity !== void 0 ? { overlayOpacity } : {},
+      ...diffGain !== void 0 ? { diffGain } : {},
+      pinA: Boolean(pinA),
+      pairMode: Boolean(pairMode),
+      ...focusRegion ? { focusRegion } : {},
+      reviews: serializeReviewsForPaths(items.map((it) => it.path)),
+      quickPlaces: await getQuickPlaces(bucket),
+      isCustomSet: false
+    },
+    uiHash
+  );
 }
 var htmlCache = /* @__PURE__ */ new Map();
 async function getHtmlCached(filePath) {
@@ -37760,10 +38179,10 @@ var itemInputSchema = external_exports.object({
   note: external_exports.string().optional().describe("Short metric or note displayed in the gallery status bar for this image."),
   compareWith: external_exports.union([external_exports.number().int().min(0), external_exports.string()]).optional().describe("Auto-pair this item (as B) against a reference (as A): pass either an index in `items` or a file path."),
   compareLabel: external_exports.string().optional().describe("Optional label for an external `compareWith` path."),
-  preferredMode: external_exports.enum(ITEM_MODES).optional().describe("Optional view mode when this item is selected (e.g. 'single' for an overview sheet inside a split set)."),
+  preferredMode: external_exports.enum(ITEM_MODES).optional().describe("Optional view mode when this item is selected (e.g. 'single' for a standalone image inside a split set)."),
   overlayStyle: external_exports.enum(OVERLAY_STYLES).optional().describe("Optional X-Ray blend style for this item."),
   overlayOpacity: external_exports.number().min(0).max(1).optional().describe("Optional X-Ray opacity (0..1) for this item."),
-  focusRegion: focusRegionSchema.optional().describe("Optional normalized ROI to auto-zoom into when this item is selected.")
+  focusRegion: focusRegionSchema.optional().describe("Optional normalized ROI to auto-zoom into \u2014 ONLY set when the user explicitly requests auto-zoom.")
 });
 var pairInputSchema = external_exports.object({
   a: external_exports.string().describe("Reference / Before image path (Image A)."),
@@ -37776,7 +38195,7 @@ var pairInputSchema = external_exports.object({
   mode: external_exports.enum(COMPARE_MODES).optional().describe("Optional per-pair compare mode ('split', 'overlay', 'diff', 'side')."),
   overlayStyle: external_exports.enum(OVERLAY_STYLES).optional().describe("Optional per-pair X-Ray style ('alpha', 'anaglyph', 'screen')."),
   overlayOpacity: external_exports.number().min(0).max(1).optional().describe("Optional per-pair X-Ray opacity (0..1)."),
-  focusRegion: focusRegionSchema.optional().describe("Normalized 0..1 ROI to auto-zoom straight onto the compared detail for this pair.")
+  focusRegion: focusRegionSchema.optional().describe("Optional normalized 0..1 ROI to auto-zoom onto a region \u2014 ONLY set when the user explicitly requests auto-zoom.")
 });
 j(
   server,
@@ -37823,14 +38242,15 @@ j(
   "open_image_gallery",
   {
     title: "Image Gallery",
-    description: "Opens or updates the persistent 0ms Image Gallery & Visual Review Cockpit in the side panel. PROACTIVE RULE: Whenever presenting a new version, fix, edit, render, or UI iteration, ALWAYS proactively pre-match comparisons in `pairs` \u2014 (1) Previous vs New (`Before \u2194 After`, mode='split' or 'overlay'/'diff') and (2) Reference/Mockup/Original vs New (`Reference \u2194 Result`, mode='split'/'overlay'/'side') \u2014 without waiting for the user to ask. You can pass BOTH `pairs` (pre-matched A\u2194B slides first) AND standalone `items`/`paths` (extra close-ups, diagnostics, sheets) in the SAME call as one unified hybrid deck.",
+    description: "Opens or updates the persistent 0ms Image Gallery & Visual Review Cockpit in the side panel. ALWAYS pass `conversationId` (your Conversation ID from <user_information>) so parallel sessions stay isolated with their own gallery & history and receive instant live auto-refresh. PROACTIVE RULE: Whenever presenting a new version, fix, edit, render, or UI iteration, ALWAYS proactively pre-match comparisons in `pairs` \u2014 (1) Previous vs New (`Before \u2194 After`, mode='split' or 'overlay'/'diff') and (2) Reference/Mockup/Original vs New (`Reference \u2194 Result`, mode='split'/'overlay'/'side') \u2014 without waiting for the user to ask. You can pass BOTH `pairs` (pre-matched A\u2194B slides first) AND standalone `items`/`paths` in the SAME call as one unified hybrid deck. Present full-frame original images directly; do NOT generate cropped/zoomed close-up sheets or set `focusRegion` auto-zoom unless the user explicitly asks.",
     inputSchema: external_exports.object({
+      conversationId: external_exports.string().optional().describe("Current conversation/session ID (from <user_information>). ALWAYS pass this so parallel sessions have isolated Image Galleries and live auto-refresh."),
       title: external_exports.string().optional().describe("Short title for the header bar (e.g. 'Guard Front & Side Alignment')."),
-      pairs: external_exports.array(pairInputSchema).optional().describe("Pre-matched A\u2194B comparison deck. Each entry is one \u2190/\u2192 slide with its exact Reference A, Candidate B, optional mode/X-Ray style, label, note, and per-pair focusRegion."),
+      pairs: external_exports.array(pairInputSchema).optional().describe("Pre-matched A\u2194B comparison deck. Each entry is one \u2190/\u2192 slide with its exact Reference A, Candidate B, optional mode/X-Ray style, label, and note."),
       path: external_exports.string().optional().describe("Directory path or single image path (loads its folder and focuses that image)."),
       paths: external_exports.array(external_exports.string()).optional().describe("Curated ordered list of specific image paths."),
       labels: external_exports.array(external_exports.string()).optional().describe("Optional parallel display labels matching `paths`."),
-      items: external_exports.array(itemInputSchema).optional().describe("Rich curated items with path, label, group, note, optional `compareWith` reference binding, `preferredMode`, and `focusRegion`."),
+      items: external_exports.array(itemInputSchema).optional().describe("Rich curated items with path, label, group, note, optional `compareWith` reference binding, and `preferredMode`."),
       activeIndex: external_exports.number().int().min(0).optional().describe("Initial slide/Image A index (defaults to 0)."),
       compareIndex: external_exports.number().int().min(0).optional().describe("Initial Image B index when not using `pairs` or `compareWith`."),
       mode: external_exports.enum(GALLERY_MODES).optional().describe("View mode: 'split' (curtain), 'overlay' (X-Ray alpha/anaglyph), 'diff' (pixel delta heatmap), 'side' (synced 2-up), 'grid' (multi-up synced), or 'single'."),
@@ -37840,7 +38260,7 @@ j(
       pinA: external_exports.boolean().optional().describe("Pin Image A (e.g. single reference) so \u2190/\u2192 cycles Image B through candidates."),
       pairMode: external_exports.boolean().optional().describe("Step consecutive pairs (0,1) -> (2,3) -> (4,5) together when using flat `paths`."),
       append: external_exports.boolean().optional().describe("Append new `pairs`/`paths`/`items` onto the currently open gallery set instead of replacing it."),
-      focusRegion: focusRegionSchema.optional().describe("Normalized 0..1 bounding box to zoom directly into on open.")
+      focusRegion: focusRegionSchema.optional().describe("Optional normalized 0..1 bounding box to auto-zoom on open \u2014 ONLY set when the user explicitly requests auto-zoom.")
     }),
     _meta: {
       ui: {
@@ -37856,8 +38276,14 @@ j(
       }
     }
   },
-  async (args) => {
-    const payload = await buildGalleryPayload(args || {}, { recordHistory: true });
+  async (args, extra) => {
+    const { scopeId, explicit } = resolveScopeId(args, extra);
+    const payload = await buildGalleryPayload(args || {}, {
+      recordHistory: true,
+      scopeId,
+      explicitScope: explicit,
+      notifySubscribers: true
+    });
     const parts = [];
     if (!payload.ok) {
       parts.push(payload.error || "Could not open path.");
@@ -37924,6 +38350,8 @@ j(
     title: "Browse Gallery Path",
     description: "Loads a directory, image file, curated set, or pair deck inside Image Gallery.",
     inputSchema: external_exports.object({
+      conversationId: external_exports.string().optional(),
+      scope: external_exports.string().optional(),
       title: external_exports.string().optional(),
       path: external_exports.string().optional(),
       paths: external_exports.array(external_exports.string()).optional(),
@@ -37948,9 +38376,15 @@ j(
       }
     }
   },
-  async (args) => {
+  async (args, extra) => {
+    const { scopeId, explicit } = resolveScopeId(args, extra);
     const recHist = typeof args?.recordHistory === "boolean" ? args.recordHistory : true;
-    const payload = await buildGalleryPayload(args || {}, { recordHistory: recHist });
+    const payload = await buildGalleryPayload(args || {}, {
+      recordHistory: recHist,
+      scopeId,
+      explicitScope: explicit,
+      notifySubscribers: recHist
+    });
     return {
       content: [{ type: "text", text: payload.ok ? "ok" : payload.error || "error" }],
       structuredContent: payload
@@ -37962,10 +38396,12 @@ j(
   "gallery_history",
   {
     title: "Navigate Gallery Set History",
-    description: "Lists or jumps to a previous curated set, pair deck, or folder in session history.",
+    description: "Lists or jumps to a previous curated set, pair deck, folder, or parallel session scope.",
     inputSchema: external_exports.object({
-      action: external_exports.enum(["list", "goto"]),
-      index: external_exports.number().int().min(0).optional()
+      action: external_exports.enum(["list", "goto", "switch_scope"]),
+      index: external_exports.number().int().min(0).optional(),
+      scope: external_exports.string().optional(),
+      targetScope: external_exports.string().optional()
     }),
     _meta: {
       ui: {
@@ -37973,67 +38409,146 @@ j(
       }
     }
   },
-  async ({ action, index }) => {
+  async ({ action, index, scope, targetScope }) => {
+    const activeScopeId = normalizeScopeId(scope) || DEFAULT_SCOPE_ID;
+    const bucket = getOrCreateScope(activeScopeId);
     if (action === "list") {
       return {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: { ok: true, ...getHistoryMeta() }
+        structuredContent: { ok: true, ...getHistoryMeta(bucket) }
       };
     }
-    if (typeof index !== "number" || index < 0 || index >= historyStack.length) {
+    if (action === "switch_scope") {
+      const nextId = normalizeScopeId(targetScope) || activeScopeId;
+      const targetBucket = getOrCreateScope(nextId);
+      const uiHash = await getGalleryUiHash();
+      if (targetBucket.latestPayload) {
+        const snap3 = targetBucket.historyCursor >= 0 ? targetBucket.historyStack[targetBucket.historyCursor] : targetBucket.historyStack[targetBucket.historyStack.length - 1];
+        if (snap3 && targetBucket.historyCursor === targetBucket.historyStack.length - 1) {
+          return {
+            content: [{ type: "text", text: "ok" }],
+            structuredContent: {
+              ...targetBucket.latestPayload,
+              sessionId: SESSION_ID,
+              uiHash,
+              scopePinned: true,
+              reviews: serializeReviewsForPaths(collectPayloadPaths(targetBucket.latestPayload)),
+              quickPlaces: await getQuickPlaces(targetBucket),
+              ...getHistoryMeta(targetBucket)
+            }
+          };
+        }
+      }
+      const snap2 = targetBucket.historyCursor >= 0 ? targetBucket.historyStack[targetBucket.historyCursor] : targetBucket.historyStack[targetBucket.historyStack.length - 1];
+      const payload2 = snap2 ? await buildGalleryPayload(buildSnapshotBrowseArgs(snap2), {
+        recordHistory: false,
+        scopeId: targetBucket.id,
+        explicitScope: true,
+        notifySubscribers: false
+      }) : await buildGalleryPayload(
+        {},
+        {
+          recordHistory: false,
+          scopeId: targetBucket.id,
+          explicitScope: true,
+          notifySubscribers: false
+        }
+      );
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: { ...payload2, scopePinned: true }
+      };
+    }
+    if (typeof index !== "number" || index < 0 || index >= bucket.historyStack.length) {
       return {
         isError: true,
         content: [{ type: "text", text: "History index out of range." }]
       };
     }
-    historyCursor = index;
-    const snap = historyStack[index];
-    const commonArgs = {
-      title: snap.title,
-      activeIndex: snap.activeIndex,
-      compareIndex: snap.compareIndex >= 0 ? snap.compareIndex : void 0,
-      mode: snap.mode,
-      overlayStyle: snap.overlayStyle,
-      overlayOpacity: snap.overlayOpacity,
-      diffGain: snap.diffGain,
-      pinA: snap.pinA,
-      pairMode: snap.pairMode,
-      focusRegion: snap.focusRegion
-    };
-    const payload = await buildGalleryPayload(
-      snap.isPairDeck ? {
-        ...commonArgs,
-        pairs: snap.pairSpecs,
-        ...snap.itemSpecs?.length ? {
-          items: snap.itemSpecs.map((s) => ({
-            path: s.rawPath,
-            ...s.label ? { label: s.label } : {},
-            ...s.group ? { group: s.group } : {},
-            ...s.note ? { note: s.note } : {},
-            ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
-            ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
-          }))
-        } : {}
-      } : snap.isCustomSet ? {
-        ...commonArgs,
-        items: snap.itemSpecs.map((s) => ({
-          path: s.rawPath,
-          ...s.label ? { label: s.label } : {},
-          ...s.group ? { group: s.group } : {},
-          ...s.note ? { note: s.note } : {},
-          ...s.compareWith !== void 0 ? { compareWith: s.compareWith } : {},
-          ...s.compareLabel ? { compareLabel: s.compareLabel } : {},
-          ...s.preferredMode ? { preferredMode: s.preferredMode } : {},
-          ...s.overlayStyle ? { overlayStyle: s.overlayStyle } : {},
-          ...s.overlayOpacity !== void 0 ? { overlayOpacity: s.overlayOpacity } : {},
-          ...s.focusRegion ? { focusRegion: s.focusRegion } : {}
-        }))
-      } : { ...commonArgs, path: snap.directory },
-      { recordHistory: false }
-    );
+    bucket.historyCursor = index;
+    const snap = bucket.historyStack[index];
+    const payload = await buildGalleryPayload(buildSnapshotBrowseArgs(snap), {
+      recordHistory: false,
+      scopeId: bucket.id,
+      explicitScope: true,
+      notifySubscribers: false
+    });
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: payload
+    };
+  }
+);
+j(
+  server,
+  "gallery_get_latest",
+  {
+    title: "Sync Latest Gallery Set for Session",
+    description: "Returns { unchanged: true } when the session scope is up to date, or the latest gallery payload when a newer revision exists.",
+    inputSchema: external_exports.object({
+      scope: external_exports.string().optional(),
+      sinceRevision: external_exports.number().int().min(0).optional()
+    }),
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async ({ scope, sinceRevision }) => {
+    const scopeId = normalizeScopeId(scope) || DEFAULT_SCOPE_ID;
+    const bucket = getOrCreateScope(scopeId);
+    const uiHash = await getGalleryUiHash();
+    if (typeof sinceRevision === "number" && bucket.revision <= sinceRevision) {
+      return {
+        content: [{ type: "text", text: "unchanged" }],
+        structuredContent: {
+          ok: true,
+          unchanged: true,
+          sessionId: SESSION_ID,
+          uiHash,
+          ...getHistoryMeta(bucket)
+        }
+      };
+    }
+    if (bucket.latestPayload) {
+      return {
+        content: [{ type: "text", text: "updated" }],
+        structuredContent: {
+          ...bucket.latestPayload,
+          unchanged: false,
+          sessionId: SESSION_ID,
+          uiHash,
+          scopePinned: true,
+          reviews: serializeReviewsForPaths(collectPayloadPaths(bucket.latestPayload)),
+          quickPlaces: await getQuickPlaces(bucket),
+          ...getHistoryMeta(bucket)
+        }
+      };
+    }
+    if (bucket.historyStack.length > 0) {
+      const snap = bucket.historyStack[bucket.historyStack.length - 1];
+      bucket.historyCursor = bucket.historyStack.length - 1;
+      const payload = await buildGalleryPayload(buildSnapshotBrowseArgs(snap), {
+        recordHistory: false,
+        scopeId: bucket.id,
+        explicitScope: true,
+        notifySubscribers: false
+      });
+      return {
+        content: [{ type: "text", text: "updated" }],
+        structuredContent: { ...payload, unchanged: false, scopePinned: true }
+      };
+    }
+    return {
+      content: [{ type: "text", text: "unchanged" }],
+      structuredContent: {
+        ok: true,
+        unchanged: true,
+        sessionId: SESSION_ID,
+        uiHash,
+        ...getHistoryMeta(bucket)
+      }
     };
   }
 );
@@ -38059,7 +38574,15 @@ j(
         if (!abs) continue;
         const k = pathKey(abs);
         if (entry === null) reviewsByPath.delete(k);
-        else reviewsByPath.set(k, entry);
+        else {
+          reviewsByPath.delete(k);
+          reviewsByPath.set(k, entry);
+          while (reviewsByPath.size > MAX_REVIEWS) {
+            const oldestKey = reviewsByPath.keys().next().value;
+            if (!oldestKey) break;
+            reviewsByPath.delete(oldestKey);
+          }
+        }
       }
     }
     return {
@@ -38287,6 +38810,8 @@ j(
           ok: true,
           sessionId: SESSION_ID,
           uiHash: hash2,
+          wsUrl: getWsUrl(),
+          eventsUrl: getEventsUrl(),
           ...parts
         }
       };
@@ -38299,7 +38824,7 @@ j(
   }
 );
 async function main() {
-  await startLocalImageServer();
+  await Promise.all([startLocalImageServer(), startLocalEventsServer()]);
   await Promise.all([
     getHtmlCached(VIEWER_HTML_PATH).catch(() => {
     }),
@@ -38329,24 +38854,30 @@ async function main() {
       };
     }
   );
+  const csp = {};
+  if (localOrigin) csp.resourceDomains = [localOrigin];
+  const connectDomains = [eventsWsOrigin, eventsOrigin].filter(Boolean);
+  if (connectDomains.length > 0) csp.connectDomains = connectDomains;
   const galleryUiMeta = {
     prefersBorder: false,
-    ...localOrigin ? { csp: { resourceDomains: [localOrigin] } } : {}
+    ...Object.keys(csp).length > 0 ? { csp } : {}
   };
   G(
     server,
     "Image Gallery & Compare UI",
     GALLERY_RESOURCE_URI,
     {
-      description: "Persistent 0ms visual review cockpit with agent-paired Split/X-Ray/Diff decks, auto-paired items, Synced Grid, Loupe, and two-way chat feedback.",
+      description: "Persistent 0ms visual review cockpit with session-isolated galleries, live WebSocket/SSE auto-refresh, agent-paired Split/X-Ray/Diff decks, auto-paired items, Synced Grid, Loupe, and two-way chat feedback.",
       mimeType: L,
       _meta: { ui: galleryUiMeta }
     },
     async () => {
       const { text: rawHtml, hash: hash2 } = await getHtmlCached(GALLERY_HTML_PATH);
+      const wsUrl = getWsUrl();
+      const evUrl = getEventsUrl();
       const html = rawHtml.replace(
         "</head>",
-        () => `<meta name="izv-session" content="${SESSION_ID}" /><meta name="izv-ui-hash" content="${hash2}" /></head>`
+        () => `<meta name="izv-session" content="${SESSION_ID}" /><meta name="izv-ui-hash" content="${hash2}" />${wsUrl ? `<meta name="izv-ws-url" content="${wsUrl}" />` : ""}${evUrl ? `<meta name="izv-events-url" content="${evUrl}" />` : ""}</head>`
       );
       return {
         contents: [

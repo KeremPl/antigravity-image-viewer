@@ -67,6 +67,17 @@ export type HistoryEntry = {
   mode: ViewMode;
 };
 
+export type ScopeSummary = {
+  scopeId: string;
+  shortId: string;
+  title: string;
+  count: number;
+  mode: ViewMode;
+  updatedAt: number;
+  historyCount: number;
+  isCurrent?: boolean;
+};
+
 export type Annotation = {
   id: string;
   kind: MarkTool;
@@ -87,8 +98,15 @@ export type ReviewEntry = {
 export type GalleryPayload = {
   ok?: boolean;
   error?: string;
+  unchanged?: boolean;
   sessionId?: string;
   uiHash?: string;
+  scopeId?: string;
+  scopePinned?: boolean;
+  revision?: number;
+  wsUrl?: string;
+  eventsUrl?: string;
+  availableScopes?: ScopeSummary[];
   title?: string;
   isCustomSet?: boolean;
   isPairDeck?: boolean;
@@ -115,6 +133,8 @@ export type GalleryPayload = {
 };
 
 export type ToolInputArgs = {
+  conversationId?: string;
+  scope?: string;
   title?: string;
   path?: string;
   paths?: string[];

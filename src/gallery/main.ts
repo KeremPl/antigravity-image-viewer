@@ -37,6 +37,7 @@ import type {
   QuickPlace,
   ReviewEntry,
   ReviewStatus,
+  ScopeSummary,
   SubdirEntry,
   ToolInputArgs,
   ViewMode,
@@ -55,6 +56,10 @@ const CURRENT_SESSION_ID =
   document.querySelector('meta[name="izv-session"]')?.getAttribute("content") || "";
 const CURRENT_UI_HASH =
   document.querySelector('meta[name="izv-ui-hash"]')?.getAttribute("content") || "";
+const INITIAL_WS_URL =
+  document.querySelector('meta[name="izv-ws-url"]')?.getAttribute("content") || "";
+const INITIAL_EVENTS_URL =
+  document.querySelector('meta[name="izv-events-url"]')?.getAttribute("content") || "";
 const uiAbort = new AbortController();
 let hotSwapping = false;
 
@@ -79,7 +84,8 @@ type GridCellState = {
 
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 32;
-const MAX_DECODED_CACHE = 48;
+// Keep active decoded bitmap cache tight so 15–20 parallel sessions stay light on RAM
+const MAX_DECODED_CACHE = 16;
 const BG_MODES: BgMode[] = ["checker", "dark", "light"];
 const BG_LABELS: Record<BgMode, string> = {
   checker: "Checker",
@@ -279,6 +285,13 @@ const state = {
     | { kind: "image"; itemIdx: number }
     | { kind: "annotation"; itemIdx: number; annId: string }
     | null,
+  // Session scope & live auto-refresh
+  scopeId: "default",
+  scopePinned: false,
+  revision: 0,
+  wsUrl: INITIAL_WS_URL,
+  eventsUrl: INITIAL_EVENTS_URL,
+  availableScopes: [] as ScopeSummary[],
   // History
   historyIndex: -1,
   historyCount: 0,
@@ -405,6 +418,58 @@ function cacheKeyFor(item: GalleryItem): string {
   return item.url || item.id;
 }
 
+function collectCurrentSetKeys(): Set<string> {
+  const keys = new Set<string>();
+  for (const it of state.items) {
+    keys.add(cacheKeyFor(it));
+    if (it.pairedRef) keys.add(cacheKeyFor(it.pairedRef));
+  }
+  for (const sl of state.pairSlides) {
+    if (sl.a) keys.add(cacheKeyFor(sl.a));
+    keys.add(cacheKeyFor(sl.b));
+  }
+  return keys;
+}
+
+function releaseDecodedEntry(entry?: DecodedEntry) {
+  if (!entry) return;
+  if (entry.isBlobUrl && !state.items.some((it) => it.url === entry.url)) {
+    URL.revokeObjectURL(entry.url);
+  }
+  // Drop decoded RGBA bitmap backing store immediately when not attached to live DOM
+  if (!entry.img.isConnected) {
+    entry.img.src = "";
+  }
+}
+
+function pruneDecodedCacheToCurrentSet() {
+  const valid = collectCurrentSetKeys();
+  for (const [k, entry] of [...decodedCache.entries()]) {
+    if (!valid.has(k)) {
+      decodedCache.delete(k);
+      releaseDecodedEntry(entry);
+    }
+  }
+  for (const [fbKey, blobUrl] of [...fallbackUrlMap.entries()]) {
+    if (!valid.has(fbKey)) {
+      fallbackUrlMap.delete(fbKey);
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+}
+
+function trimMemoryForBackground() {
+  clearSamplerCache();
+  const { itemA, itemB } = resolveActivePair();
+  const keepA = itemA ? cacheKeyFor(itemA) : "";
+  const keepB = itemB ? cacheKeyFor(itemB) : "";
+  for (const [k, entry] of [...decodedCache.entries()]) {
+    if (k === keepA || k === keepB) continue;
+    decodedCache.delete(k);
+    releaseDecodedEntry(entry);
+  }
+}
+
 function putDecodedCache(entry: DecodedEntry) {
   if (decodedCache.has(entry.key)) {
     decodedCache.delete(entry.key);
@@ -426,9 +491,7 @@ function putDecodedCache(entry: DecodedEntry) {
     }
     const evicted = decodedCache.get(oldestKey);
     decodedCache.delete(oldestKey);
-    if (evicted?.isBlobUrl && !state.items.some((it) => it.url === evicted.url)) {
-      URL.revokeObjectURL(evicted.url);
-    }
+    releaseDecodedEntry(evicted);
   }
 }
 
@@ -475,7 +538,7 @@ function decodeImageUrl(
 }
 
 async function fetchFallbackBlobUrl(item: GalleryItem): Promise<string> {
-  const fbKey = item.path || item.id;
+  const fbKey = item.url || item.path || item.id;
   const existing = fallbackUrlMap.get(fbKey);
   if (existing) return existing;
 
@@ -516,7 +579,7 @@ function ensureDecoded(item: GalleryItem): Promise<DecodedEntry> {
   if (inflight) return inflight;
 
   const promise = (async () => {
-    const fbKey = item.path || item.id;
+    const fbKey = item.url || item.path || item.id;
     let url = fallbackUrlMap.get(fbKey) || item.url;
     let isBlobUrl = Boolean(item.isLocalDrop || fallbackUrlMap.has(fbKey));
     let img: HTMLImageElement;
@@ -554,10 +617,11 @@ function ensureDecoded(item: GalleryItem): Promise<DecodedEntry> {
 }
 
 function prefetchNeighbors() {
+  if (document.hidden) return;
   if (state.isPairDeck) {
     const n = state.pairSlides.length;
     if (n <= 1 || state.activeIndex < 0) return;
-    for (const d of [1, -1, 2, -2]) {
+    for (const d of [1, -1]) {
       const idx = ((state.activeIndex + d) % n + n) % n;
       const sl = state.pairSlides[idx];
       if (!sl) continue;
@@ -577,7 +641,7 @@ function prefetchNeighbors() {
         : state.activeIndex;
   if (pivot < 0) return;
 
-  const offsets = [1, -1, 2, -2, 3];
+  const offsets = [1, -1, 2];
   for (const d of offsets) {
     const idx = ((pivot + d) % n + n) % n;
     const item = state.items[idx];
@@ -1511,6 +1575,12 @@ function updateHeaderAndBreadcrumbs() {
   const count = state.isPairDeck ? state.pairSlides.length : state.items.length;
   elHeaderCount.textContent = state.isPairDeck ? `${count} pairs` : String(count);
   elHeaderCount.classList.toggle("hidden", count === 0);
+  const sessNote =
+    state.scopeId && state.scopeId !== "default" ? `Session #${state.scopeId.slice(0, 8)}` : "Default session";
+  elBtnTitle.title =
+    state.availableScopes.length > 1
+      ? `${sessNote} · Click for history & ${state.availableScopes.length} active sessions`
+      : `${sessNote} · Gallery set history`;
 
   elBtnHistPrev.disabled = state.historyIndex <= 0;
   elBtnHistNext.disabled = state.historyIndex < 0 || state.historyIndex >= state.historyCount - 1;
@@ -2108,11 +2178,57 @@ function renderQuickPlaces(places?: QuickPlace[]) {
   }
 }
 
+function formatRelativeAge(ts?: number): string {
+  if (!ts) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 15) return "now";
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h`;
+}
+
 function renderHistoryMenu() {
   elHistoryMenu.textContent = "";
+
+  if (state.availableScopes.length > 1) {
+    const sessHeader = document.createElement("div");
+    sessHeader.className = "menu-section";
+    sessHeader.textContent = `Active Sessions (${state.availableScopes.length})`;
+    elHistoryMenu.appendChild(sessHeader);
+
+    for (const sc of state.availableScopes) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isCur = sc.scopeId === state.scopeId;
+      btn.className = `menu-item${isCur ? " is-on" : ""}`;
+      btn.title = `Session ${sc.scopeId}\n${sc.title} (${sc.historyCount} set${sc.historyCount === 1 ? "" : "s"})`;
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = sc.title || "Image Gallery";
+      nameSpan.style.overflow = "hidden";
+      nameSpan.style.textOverflow = "ellipsis";
+      const metaSpan = document.createElement("span");
+      metaSpan.className = "history-item-meta";
+      const age = formatRelativeAge(sc.updatedAt);
+      metaSpan.textContent = `#${sc.shortId}${age ? ` · ${age}` : ""}`;
+      btn.append(nameSpan, metaSpan);
+      btn.addEventListener("click", () => {
+        closePopovers();
+        if (!isCur) void switchScope(sc.scopeId);
+      });
+      elHistoryMenu.appendChild(btn);
+    }
+
+    const div = document.createElement("div");
+    div.className = "menu-divider";
+    elHistoryMenu.appendChild(div);
+  }
+
   const header = document.createElement("div");
   header.className = "menu-section";
-  header.textContent = `Session History (${state.historyList.length})`;
+  const scopeTag = state.scopeId && state.scopeId !== "default" ? ` · #${state.scopeId.slice(0, 8)}` : "";
+  header.textContent = `Session History (${state.historyList.length})${scopeTag}`;
   elHistoryMenu.appendChild(header);
 
   if (!state.historyList.length) {
@@ -2737,6 +2853,7 @@ function toggleAbBlink() {
 
 function buildBrowseArgsFromCurrentState(recordHistory = false): Record<string, unknown> {
   const base: Record<string, unknown> = {
+    scope: state.scopeId,
     title: state.title,
     activeIndex: Math.max(0, state.activeIndex),
     mode: state.mode,
@@ -2801,7 +2918,10 @@ function buildBrowseArgsFromCurrentState(recordHistory = false): Record<string, 
 }
 
 async function rehydrateStalePayload(payload: GalleryPayload): Promise<boolean> {
-  const browseArgs: Record<string, unknown> = { recordHistory: false };
+  const browseArgs: Record<string, unknown> = {
+    recordHistory: false,
+    scope: payload.scopeId || state.scopeId,
+  };
   if (payload.title) browseArgs.title = payload.title;
 
   if (payload.isPairDeck && Array.isArray(payload.pairSlides) && payload.pairSlides.length > 0) {
@@ -2898,6 +3018,8 @@ async function hotSwapUi(payload: GalleryPayload): Promise<boolean> {
         ok?: boolean;
         sessionId?: string;
         uiHash?: string;
+        wsUrl?: string;
+        eventsUrl?: string;
         css?: string;
         bodyHtml?: string;
         js?: string;
@@ -2916,16 +3038,34 @@ async function hotSwapUi(payload: GalleryPayload): Promise<boolean> {
       return false;
     }
 
-    // Update meta tags so the newly booted bundle knows the current hash & session
+    // Update meta tags so the newly booted bundle knows the current hash, session, and live endpoints
     const hashMeta = document.querySelector('meta[name="izv-ui-hash"]');
     if (hashMeta && sc.uiHash) hashMeta.setAttribute("content", sc.uiHash);
     const sessMeta = document.querySelector('meta[name="izv-session"]');
     if (sessMeta && sc.sessionId) sessMeta.setAttribute("content", sc.sessionId);
+    if (sc.wsUrl) {
+      let wsMeta = document.querySelector('meta[name="izv-ws-url"]');
+      if (!wsMeta) {
+        wsMeta = document.createElement("meta");
+        wsMeta.setAttribute("name", "izv-ws-url");
+        document.head.appendChild(wsMeta);
+      }
+      wsMeta.setAttribute("content", sc.wsUrl);
+    }
+    if (sc.eventsUrl) {
+      let evMeta = document.querySelector('meta[name="izv-events-url"]');
+      if (!evMeta) {
+        evMeta = document.createElement("meta");
+        evMeta.setAttribute("name", "izv-events-url");
+        document.head.appendChild(evMeta);
+      }
+      evMeta.setAttribute("content", sc.eventsUrl);
+    }
 
     izvWin.__izvHotPayload = payload;
     izvWin.__izvHotNotice = "UI auto-updated";
 
-    // Tear down old global listeners & observers cleanly
+    // Tear down old global listeners, SSE stream, timers & observers cleanly
     izvWin.__izvCleanup?.();
 
     // Swap styles, DOM, and execute new bundle via inline <script> (allowed by CSP)
@@ -2944,7 +3084,13 @@ async function hotSwapUi(payload: GalleryPayload): Promise<boolean> {
   }
 }
 
-function applyGalleryPayload(payload: GalleryPayload, allowRehydrate = true) {
+function applyGalleryPayload(
+  payload: GalleryPayload,
+  allowRehydrate = true,
+  announceUpdate = false,
+  forceApply = false,
+) {
+  const hadLoadedSet = state.items.length > 0 || state.pairSlides.length > 0;
   // Live UI Auto-Update: if dist/gallery.html was rebuilt, hot-swap the open tab automatically!
   if (
     state.connected &&
@@ -2955,7 +3101,7 @@ function applyGalleryPayload(payload: GalleryPayload, allowRehydrate = true) {
   ) {
     void hotSwapUi(payload).then((swapped) => {
       if (!swapped) {
-        applyGalleryPayload({ ...payload, uiHash: CURRENT_UI_HASH }, allowRehydrate);
+        applyGalleryPayload({ ...payload, uiHash: CURRENT_UI_HASH }, allowRehydrate, announceUpdate, forceApply);
       }
     });
     return;
@@ -2973,9 +3119,40 @@ function applyGalleryPayload(payload: GalleryPayload, allowRehydrate = true) {
     hasSavedItems
   ) {
     void rehydrateStalePayload(payload).then((ok) => {
-      if (!ok) applyGalleryPayload(payload, false);
+      if (!ok) applyGalleryPayload(payload, false, announceUpdate, forceApply);
     });
     return;
+  }
+
+  const incomingScope = payload.scopeId || state.scopeId || "default";
+  const incomingRev = typeof payload.revision === "number" ? payload.revision : -1;
+  if (payload.wsUrl) state.wsUrl = payload.wsUrl;
+  if (payload.eventsUrl) state.eventsUrl = payload.eventsUrl;
+  if (Array.isArray(payload.availableScopes)) state.availableScopes = payload.availableScopes;
+
+  // Deduplicate identical (scope, revision) when both host tool-result and live SSE deliver the same update
+  if (
+    !forceApply &&
+    incomingScope === state.scopeId &&
+    incomingRev > 0 &&
+    incomingRev === state.revision &&
+    state.historyIndex === state.historyCount - 1 &&
+    hadLoadedSet
+  ) {
+    if (typeof payload.scopePinned === "boolean" && payload.scopePinned) {
+      state.scopePinned = true;
+    }
+    ensureLiveSubscription();
+    return;
+  }
+
+  const scopeChanged = incomingScope !== state.scopeId;
+  state.scopeId = incomingScope;
+  if (typeof payload.scopePinned === "boolean") {
+    state.scopePinned = payload.scopePinned || state.scopePinned;
+  }
+  if (incomingRev >= 0) {
+    state.revision = scopeChanged ? incomingRev : Math.max(state.revision, incomingRev);
   }
 
   closePopovers();
@@ -3099,8 +3276,14 @@ function applyGalleryPayload(payload: GalleryPayload, allowRehydrate = true) {
     elEmptySub.classList.remove("error");
   }
 
+  pruneDecodedCacheToCurrentSet();
   renderFilmstrip();
   void renderCurrentView(false);
+  ensureLiveSubscription();
+  if (announceUpdate && hadLoadedSet && maxLen > 0) {
+    const unit = state.isPairDeck ? (maxLen === 1 ? "pair" : "pairs") : (maxLen === 1 ? "image" : "images");
+    showHud(`Updated · ${state.title} (${maxLen} ${unit})`);
+  }
 }
 
 async function browsePath(targetPath: string) {
@@ -3109,11 +3292,11 @@ async function browsePath(targetPath: string) {
     showHud("Loading folder…");
     const res = await app.callServerTool<{ structuredContent?: GalleryPayload }>(
       "gallery_browse",
-      { path: targetPath },
+      { path: targetPath, scope: state.scopeId },
       10000,
     );
     if (res?.structuredContent) {
-      applyGalleryPayload(res.structuredContent, false);
+      applyGalleryPayload(res.structuredContent, false, false, true);
     }
   } catch (err) {
     showHud(err instanceof Error ? err.message : "Could not browse path");
@@ -3122,6 +3305,11 @@ async function browsePath(targetPath: string) {
 
 async function refreshCurrentSet() {
   if (!state.connected) return;
+  // First check if the agent pushed a newer revision for this session
+  const prevRev = state.revision;
+  await syncLatestFromServer(true);
+  if (state.revision > prevRev) return;
+
   if ((state.isCustomSet || state.isPairDeck) && state.items.some((it) => Boolean(it.path))) {
     try {
       showHud("Refreshing set…");
@@ -3131,7 +3319,7 @@ async function refreshCurrentSet() {
         10000,
       );
       if (res?.structuredContent) {
-        applyGalleryPayload(res.structuredContent, false);
+        applyGalleryPayload(res.structuredContent, false, false, true);
         showHud("Refreshed from disk");
       }
     } catch (err) {
@@ -3148,14 +3336,59 @@ async function jumpToHistory(index: number) {
   try {
     const res = await app.callServerTool<{ structuredContent?: GalleryPayload }>(
       "gallery_history",
-      { action: "goto", index },
+      { action: "goto", index, scope: state.scopeId },
       10000,
     );
     if (res?.structuredContent) {
-      applyGalleryPayload(res.structuredContent, false);
+      applyGalleryPayload(res.structuredContent, false, false, true);
     }
   } catch (err) {
     showHud(err instanceof Error ? err.message : "Could not load history set");
+  }
+}
+
+async function switchScope(targetScope: string) {
+  if (!state.connected || !targetScope) return;
+  try {
+    const res = await app.callServerTool<{ structuredContent?: GalleryPayload }>(
+      "gallery_history",
+      { action: "switch_scope", scope: state.scopeId, targetScope },
+      10000,
+    );
+    if (res?.structuredContent) {
+      state.scopePinned = true;
+      applyGalleryPayload(res.structuredContent, false, false, true);
+      showHud(`Session · ${res.structuredContent.title || targetScope.slice(0, 8)}`);
+    }
+  } catch (err) {
+    showHud(err instanceof Error ? err.message : "Could not switch session");
+  }
+}
+
+async function refreshHistoryAndScopes() {
+  if (!state.connected) return;
+  try {
+    const res = await app.callServerTool<{
+      structuredContent?: {
+        ok?: boolean;
+        historyIndex?: number;
+        historyCount?: number;
+        historyList?: HistoryEntry[];
+        availableScopes?: ScopeSummary[];
+      };
+    }>("gallery_history", { action: "list", scope: state.scopeId }, 4000);
+    const sc = res?.structuredContent;
+    if (!sc?.ok) return;
+    if (typeof sc.historyIndex === "number") state.historyIndex = sc.historyIndex;
+    if (typeof sc.historyCount === "number") state.historyCount = sc.historyCount;
+    if (Array.isArray(sc.historyList)) state.historyList = sc.historyList;
+    if (Array.isArray(sc.availableScopes)) state.availableScopes = sc.availableScopes;
+    updateHeaderAndBreadcrumbs();
+    if (!elHistoryMenu.classList.contains("hidden")) {
+      renderHistoryMenu();
+    }
+  } catch {
+    // Ignore transient errors
   }
 }
 
@@ -3425,7 +3658,11 @@ elBtnTitle.addEventListener("click", (e) => {
   e.stopPropagation();
   elMoreMenu.classList.add("hidden");
   renderHistoryMenu();
+  const willShow = elHistoryMenu.classList.contains("hidden");
   elHistoryMenu.classList.toggle("hidden");
+  if (willShow) {
+    void refreshHistoryAndScopes();
+  }
 });
 elBtnTogglePath.addEventListener("click", () => {
   state.showPathBar = !state.showPathBar;
@@ -4112,7 +4349,321 @@ ro.observe(elPaneA);
 ro.observe(elPaneB);
 ro.observe(elGridView);
 
+// Live Session-Scoped Auto-Refresh Engine:
+// 1. Primary: WebSocket (`ws://127.0.0.1:<port>/ws`) — bypasses Chromium's 6-connection HTTP/1.1 cap (supports 20–200+ parallel sessions at 0ms).
+// 2. Secondary: SSE (`EventSource`) with 3s stall guard (never hangs in HTTP/1.1 queue).
+// 3. Tertiary: Visibility/Focus sync + 1.5s lightweight MCP poll only when live socket is not open.
+// Plus automatic background RAM trimming when tab/conversation is hidden.
+let wsClient: WebSocket | null = null;
+let wsConnectedScope = "";
+let wsReconnectTimer = 0;
+let wsBackoffMs = 1000;
+let sseSource: EventSource | null = null;
+let sseConnectedScope = "";
+let sseStallTimer = 0;
+let livePushOpen = false;
+let fallbackPollTimer = 0;
+let bgTrimTimer = 0;
+let syncInFlight = false;
+let syncQueued = false;
+let lastSyncAt = 0;
+
+function closeLivePush() {
+  window.clearTimeout(wsReconnectTimer);
+  wsReconnectTimer = 0;
+  window.clearTimeout(sseStallTimer);
+  sseStallTimer = 0;
+  if (wsClient) {
+    try {
+      wsClient.onopen = null;
+      wsClient.onmessage = null;
+      wsClient.onerror = null;
+      wsClient.onclose = null;
+      wsClient.close();
+    } catch {}
+    wsClient = null;
+  }
+  wsConnectedScope = "";
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+  sseConnectedScope = "";
+  livePushOpen = false;
+}
+
+function clearFallbackPoll() {
+  window.clearTimeout(fallbackPollTimer);
+  fallbackPollTimer = 0;
+}
+
+function scheduleFallbackPoll() {
+  clearFallbackPoll();
+  if (!state.connected || hotSwapping || document.hidden) return;
+  const delay = livePushOpen ? 20000 : 1500;
+  fallbackPollTimer = window.setTimeout(() => {
+    void syncLatestFromServer(false).finally(() => {
+      scheduleFallbackPoll();
+    });
+  }, delay);
+}
+
+function handlePushPayload(rawData: string) {
+  if (hotSwapping) return;
+  try {
+    const data = JSON.parse(rawData || "{}") as {
+      scopeId?: string;
+      revision?: number;
+      uiHash?: string;
+    };
+    if (data.scopeId && data.scopeId !== (state.scopeId || "default")) return;
+    const serverRev = typeof data.revision === "number" ? data.revision : -1;
+    const uiChanged = Boolean(data.uiHash && CURRENT_UI_HASH && data.uiHash !== CURRENT_UI_HASH);
+    if (serverRev > state.revision || uiChanged) {
+      void syncLatestFromServer(true);
+    }
+  } catch {
+    void syncLatestFromServer(true);
+  }
+}
+
+function connectSseFallback(scope: string) {
+  const baseUrl = state.eventsUrl || INITIAL_EVENTS_URL;
+  if (!baseUrl || typeof EventSource !== "function" || document.hidden || hotSwapping) {
+    scheduleFallbackPoll();
+    return;
+  }
+  if (sseSource && sseConnectedScope === scope && sseSource.readyState !== EventSource.CLOSED) {
+    scheduleFallbackPoll();
+    return;
+  }
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+  window.clearTimeout(sseStallTimer);
+
+  try {
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    const es = new EventSource(`${baseUrl}${sep}scope=${encodeURIComponent(scope)}`);
+    sseSource = es;
+    sseConnectedScope = scope;
+
+    // Close stalled SSE after 3s so it never piles up in Chromium's 6-socket HTTP/1.1 queue
+    sseStallTimer = window.setTimeout(() => {
+      if (sseSource === es && es.readyState !== EventSource.OPEN) {
+        es.close();
+        sseSource = null;
+        sseConnectedScope = "";
+        livePushOpen = false;
+        scheduleFallbackPoll();
+      }
+    }, 3000);
+
+    es.onopen = () => {
+      if (sseSource !== es) return;
+      window.clearTimeout(sseStallTimer);
+      livePushOpen = true;
+      scheduleFallbackPoll();
+    };
+    es.addEventListener("hello", (ev) => {
+      if (sseSource === es) handlePushPayload((ev as MessageEvent).data);
+    });
+    es.addEventListener("update", (ev) => {
+      if (sseSource === es) handlePushPayload((ev as MessageEvent).data);
+    });
+    es.onerror = () => {
+      if (sseSource !== es) return;
+      window.clearTimeout(sseStallTimer);
+      es.close();
+      sseSource = null;
+      sseConnectedScope = "";
+      livePushOpen = false;
+      scheduleFallbackPoll();
+    };
+  } catch {
+    livePushOpen = false;
+    scheduleFallbackPoll();
+  }
+}
+
+function ensureLiveSubscription() {
+  if (!state.connected || hotSwapping) return;
+  if (document.hidden) {
+    closeLivePush();
+    clearFallbackPoll();
+    return;
+  }
+
+  const scope = state.scopeId || "default";
+  const wsBase = state.wsUrl || INITIAL_WS_URL;
+
+  if (wsBase && typeof WebSocket === "function") {
+    if (
+      wsClient &&
+      wsConnectedScope === scope &&
+      (wsClient.readyState === WebSocket.OPEN || wsClient.readyState === WebSocket.CONNECTING)
+    ) {
+      scheduleFallbackPoll();
+      return;
+    }
+    closeLivePush();
+    try {
+      const sep = wsBase.includes("?") ? "&" : "?";
+      const ws = new WebSocket(`${wsBase}${sep}scope=${encodeURIComponent(scope)}`);
+      wsClient = ws;
+      wsConnectedScope = scope;
+      livePushOpen = false;
+
+      ws.onopen = () => {
+        if (wsClient !== ws) return;
+        livePushOpen = true;
+        wsBackoffMs = 1000;
+        scheduleFallbackPoll();
+      };
+      ws.onmessage = (ev) => {
+        if (wsClient !== ws) return;
+        if (typeof ev.data === "string") handlePushPayload(ev.data);
+      };
+      ws.onerror = () => {
+        // onclose handles reconnect / fallback cleanly
+      };
+      ws.onclose = () => {
+        if (wsClient !== ws) return;
+        wsClient = null;
+        wsConnectedScope = "";
+        const wasOpen = livePushOpen;
+        livePushOpen = false;
+        scheduleFallbackPoll();
+        if (document.hidden || hotSwapping) return;
+        if (!wasOpen) {
+          // WebSocket blocked or unavailable -> try SSE once, then rely on fallback poll
+          connectSseFallback(scope);
+        } else {
+          const wait = wsBackoffMs;
+          wsBackoffMs = Math.min(8000, wsBackoffMs * 2);
+          wsReconnectTimer = window.setTimeout(() => {
+            if (!document.hidden && !hotSwapping) ensureLiveSubscription();
+          }, wait);
+        }
+      };
+      scheduleFallbackPoll();
+      return;
+    } catch {
+      livePushOpen = false;
+    }
+  }
+
+  connectSseFallback(scope);
+}
+
+async function syncLatestFromServer(force = false) {
+  if (!state.connected || hotSwapping) return;
+  const now = Date.now();
+  if (!force && now - lastSyncAt < 350) return;
+  if (syncInFlight) {
+    if (force) syncQueued = true;
+    return;
+  }
+  syncInFlight = true;
+  lastSyncAt = now;
+  const targetScope = state.scopeId || "default";
+  try {
+    const res = await app.callServerTool<{ structuredContent?: GalleryPayload }>(
+      "gallery_get_latest",
+      {
+        scope: targetScope,
+        sinceRevision: state.revision,
+      },
+      6000,
+    );
+    const sc = res?.structuredContent;
+    if (!sc || !sc.ok) return;
+    if (targetScope !== (state.scopeId || "default")) return;
+    if (sc.wsUrl) state.wsUrl = sc.wsUrl;
+    if (sc.eventsUrl) state.eventsUrl = sc.eventsUrl;
+    if (Array.isArray(sc.availableScopes)) state.availableScopes = sc.availableScopes;
+
+    if (sc.unchanged) {
+      if (sc.uiHash && CURRENT_UI_HASH && sc.uiHash !== CURRENT_UI_HASH && !hotSwapping) {
+        void hotSwapUi({
+          ...sc,
+          title: state.title,
+          isCustomSet: state.isCustomSet,
+          isPairDeck: state.isPairDeck,
+          directory: state.directory,
+          parentDir: state.parentDir,
+          subdirs: state.subdirs,
+          items: state.items,
+          pairSlides: state.pairSlides,
+          activeIndex: state.activeIndex,
+          compareIndex: state.compareIndex,
+          mode: state.mode,
+          overlayStyle: state.overlayStyle,
+          overlayOpacity: state.overlayOpacity,
+          diffGain: state.diffGain,
+          pinA: state.pinA,
+          pairMode: state.pairMode,
+          historyIndex: state.historyIndex,
+          historyCount: state.historyCount,
+          historyList: state.historyList,
+        });
+      }
+      return;
+    }
+
+    applyGalleryPayload(sc, false, true);
+  } catch {
+    // Keep current UI state on transient reconnect errors
+  } finally {
+    syncInFlight = false;
+    if (syncQueued) {
+      syncQueued = false;
+      void syncLatestFromServer(true);
+    }
+  }
+}
+
+document.addEventListener(
+  "visibilitychange",
+  () => {
+    if (document.hidden) {
+      closeLivePush();
+      clearFallbackPoll();
+      // Release neighbor bitmaps & sampler canvases after 3s in background to keep parallel sessions RAM-light
+      window.clearTimeout(bgTrimTimer);
+      bgTrimTimer = window.setTimeout(() => {
+        if (document.hidden) trimMemoryForBackground();
+      }, 3000);
+    } else {
+      window.clearTimeout(bgTrimTimer);
+      bgTrimTimer = 0;
+      ensureLiveSubscription();
+      void syncLatestFromServer(true);
+      prefetchNeighbors();
+    }
+  },
+  { signal: uiAbort.signal },
+);
+
+window.addEventListener(
+  "focus",
+  () => {
+    if (!document.hidden) {
+      window.clearTimeout(bgTrimTimer);
+      bgTrimTimer = 0;
+      ensureLiveSubscription();
+      void syncLatestFromServer(false);
+    }
+  },
+  { signal: uiAbort.signal },
+);
+
 izvWin.__izvCleanup = () => {
+  closeLivePush();
+  clearFallbackPoll();
+  window.clearTimeout(bgTrimTimer);
+  clearSamplerCache();
   uiAbort.abort();
   ro.disconnect();
   window.cancelAnimationFrame(state.rafId);
@@ -4174,7 +4725,7 @@ app.ontoolresult = (result) => {
   if (!state.connected) {
     state.pendingPayload = payload;
   } else {
-    applyGalleryPayload(payload, true);
+    applyGalleryPayload(payload, true, true);
   }
 };
 
@@ -4214,6 +4765,7 @@ async function init() {
       scheduleInputFallback(pendingInputArgs);
     } else {
       updateReviewUi();
+      ensureLiveSubscription();
     }
   } catch (err) {
     elEmptySub.textContent = err instanceof Error ? err.message : "Failed to connect to host.";
