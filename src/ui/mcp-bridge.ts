@@ -48,13 +48,39 @@ export class LiteMcpApp {
   private hostContext: HostContext | undefined;
   private hostCapabilities: Record<string, unknown> | undefined;
   private listening = false;
+  private queuedToolInput: unknown[] = [];
+  private queuedToolResult: unknown[] = [];
 
-  ontoolinput?: (params: unknown) => void;
-  ontoolresult?: (params: unknown) => void;
+  private _ontoolinput?: (params: unknown) => void;
+  private _ontoolresult?: (params: unknown) => void;
   onhostcontextchanged?: (ctx: HostContext) => void;
   onevent?: (method: string) => void;
 
-  constructor(private appInfo: { name: string; version: string }) {}
+  constructor(private appInfo: { name: string; version: string }) {
+    this.ensureListener();
+  }
+
+  get ontoolinput(): ((params: unknown) => void) | undefined {
+    return this._ontoolinput;
+  }
+  set ontoolinput(fn: ((params: unknown) => void) | undefined) {
+    this._ontoolinput = fn;
+    if (fn && this.queuedToolInput.length > 0) {
+      const q = this.queuedToolInput.splice(0);
+      for (const p of q) fn(p);
+    }
+  }
+
+  get ontoolresult(): ((params: unknown) => void) | undefined {
+    return this._ontoolresult;
+  }
+  set ontoolresult(fn: ((params: unknown) => void) | undefined) {
+    this._ontoolresult = fn;
+    if (fn && this.queuedToolResult.length > 0) {
+      const q = this.queuedToolResult.splice(0);
+      for (const p of q) fn(p);
+    }
+  }
 
   getHostContext(): HostContext | undefined {
     return this.hostContext;
@@ -113,11 +139,13 @@ export class LiteMcpApp {
       return;
     }
 
-    // Inbound notifications from host
+    // Inbound notifications from host (buffer if handler not attached yet)
     if (method === "ui/notifications/tool-input") {
-      this.ontoolinput?.(msg.params);
+      if (this._ontoolinput) this._ontoolinput(msg.params);
+      else this.queuedToolInput.push(msg.params);
     } else if (method === "ui/notifications/tool-result") {
-      this.ontoolresult?.(msg.params);
+      if (this._ontoolresult) this._ontoolresult(msg.params);
+      else this.queuedToolResult.push(msg.params);
     } else if (method === "ui/notifications/host-context-changed") {
       const patch = (msg.params || {}) as HostContext;
       this.hostContext = { ...(this.hostContext || {}), ...patch };

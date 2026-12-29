@@ -7257,7 +7257,7 @@ var require_dist = __commonJS({
 
 // src/server.mjs
 import { createReadStream } from "node:fs";
-import { open as open2, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open as open2, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomBytes } from "node:crypto";
@@ -36720,23 +36720,382 @@ var naturalSort = new Intl.Collator(void 0, {
 var SERVER_TOKEN = randomBytes(24).toString("hex");
 var SESSION_ID = randomBytes(8).toString("hex");
 var DEFAULT_SCOPE_ID = "default";
-var MAX_SCOPES = 128;
+var MAX_MEMORY_SCOPES = 64;
+var MAX_INDEX_SCOPES = 5e3;
 var MAX_AVAILABLE_SCOPES_IN_PAYLOAD = 20;
 var MAX_IMAGE_IDS = 2e4;
-var MAX_REVIEWS = 4e3;
+var MAX_REVIEWS = 8e3;
 var WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var SAFE_SCOPE_FILE_RE = /^[a-zA-Z0-9._-]{1,80}$/;
 var idToPath = /* @__PURE__ */ new Map();
 var pathToId = /* @__PURE__ */ new Map();
 var reviewsByPath = /* @__PURE__ */ new Map();
 var scopes = /* @__PURE__ */ new Map();
+var scopeIndex = /* @__PURE__ */ new Map();
+var recoveredTranscriptScopes = /* @__PURE__ */ new Set();
 var sseClientsByScope = /* @__PURE__ */ new Map();
 var wsClientsByScope = /* @__PURE__ */ new Map();
-var lastActiveScopeId = DEFAULT_SCOPE_ID;
 var nextImageId = 1;
 var nextHistoryId = 1;
 var localOrigin = "";
 var eventsOrigin = "";
 var eventsWsOrigin = "";
+var imgHttpServer = null;
+var eventsHttpServer = null;
+function resolveDataDir() {
+  for (const arg of process.argv.slice(2)) {
+    if (arg.startsWith("--data-dir=")) {
+      const val = arg.slice("--data-dir=".length).trim();
+      if (val && !val.includes("${PLUGIN_DATA}")) return resolve(val);
+    }
+  }
+  if (process.env.IZV_DATA_DIR && process.env.IZV_DATA_DIR.trim()) {
+    return resolve(process.env.IZV_DATA_DIR.trim());
+  }
+  return join(homedir(), ".gemini", "antigravity", "plugin_data", "image-zoom-viewer");
+}
+var DATA_DIR = resolveDataDir();
+var SCOPES_DIR = join(DATA_DIR, "scopes");
+var SCOPES_INDEX_PATH = join(DATA_DIR, "scopes-index.json");
+var REVIEWS_FILE_PATH = join(DATA_DIR, "reviews.json");
+var LEGACY_STATE_FILE_PATH = join(DATA_DIR, "gallery-state.json");
+var BRAIN_DIR = join(homedir(), ".gemini", "antigravity", "brain");
+var dirtyScopeShards = /* @__PURE__ */ new Map();
+var indexDirty = false;
+var reviewsDirty = false;
+var persistTimer = null;
+var persistInFlight = false;
+var persistQueued = false;
+function scopeShardPath(scopeId) {
+  const safe = SAFE_SCOPE_FILE_RE.test(scopeId) ? scopeId : `h_${createHash("sha256").update(scopeId).digest("hex").slice(0, 32)}`;
+  return join(SCOPES_DIR, `${safe}.json`);
+}
+function serializeScopeShard(b) {
+  return {
+    version: 2,
+    id: b.id,
+    historyStack: b.historyStack.slice(-MAX_HISTORY_ENTRIES),
+    historyCursor: Math.min(b.historyCursor, b.historyStack.length - 1),
+    recentDirs: b.recentDirs.slice(0, 8),
+    revision: b.revision,
+    updatedAt: b.updatedAt,
+    latestTitle: b.latestTitle,
+    latestCount: b.latestCount,
+    latestMode: b.latestMode,
+    latestSignature: b.latestSignature || ""
+  };
+}
+function hydrateBucketFromData(scopeId, s) {
+  const b = createScopeBucket(scopeId);
+  b.historyStack = Array.isArray(s.historyStack) ? s.historyStack.slice(-MAX_HISTORY_ENTRIES) : [];
+  b.historyCursor = typeof s.historyCursor === "number" ? Math.max(-1, Math.min(s.historyCursor, b.historyStack.length - 1)) : b.historyStack.length - 1;
+  b.recentDirs = Array.isArray(s.recentDirs) ? s.recentDirs.slice(0, 8) : [];
+  b.revision = typeof s.revision === "number" && s.revision >= 0 ? s.revision : b.historyStack.length;
+  b.updatedAt = typeof s.updatedAt === "number" ? s.updatedAt : Date.now();
+  b.latestTitle = typeof s.latestTitle === "string" ? s.latestTitle : "Image Gallery";
+  b.latestCount = typeof s.latestCount === "number" ? s.latestCount : 0;
+  b.latestMode = typeof s.latestMode === "string" ? s.latestMode : "single";
+  b.latestSignature = typeof s.latestSignature === "string" ? s.latestSignature : "";
+  return b;
+}
+function updateScopeIndexFromBucket(b) {
+  if (!b || !b.id) return;
+  if (b.historyStack.length === 0 && b.recentDirs.length === 0) return;
+  const snap = b.historyCursor >= 0 && b.historyCursor < b.historyStack.length ? b.historyStack[b.historyCursor] : b.historyStack[b.historyStack.length - 1];
+  scopeIndex.set(b.id, {
+    scopeId: b.id,
+    shortId: shortScopeLabel(b.id),
+    title: snap?.title || b.latestTitle || "Image Gallery",
+    count: snap?.count ?? b.latestCount ?? 0,
+    mode: snap?.mode || b.latestMode || "single",
+    updatedAt: b.updatedAt,
+    historyCount: b.historyStack.length
+  });
+  indexDirty = true;
+  if (scopeIndex.size > MAX_INDEX_SCOPES) {
+    let oldestId = "";
+    let oldestTs = Infinity;
+    for (const [id, entry] of scopeIndex.entries()) {
+      if (id === b.id || id === DEFAULT_SCOPE_ID) continue;
+      if (entry.updatedAt < oldestTs) {
+        oldestTs = entry.updatedAt;
+        oldestId = id;
+      }
+    }
+    if (oldestId) {
+      scopeIndex.delete(oldestId);
+      dirtyScopeShards.delete(oldestId);
+      void unlink(scopeShardPath(oldestId)).catch(() => {
+      });
+    }
+  }
+}
+async function atomicWriteJson(filePath, obj) {
+  const data = JSON.stringify(obj);
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(tmp, data, "utf-8");
+  await rename(tmp, filePath).catch(async () => {
+    await writeFile(filePath, data, "utf-8");
+    await unlink(tmp).catch(() => {
+    });
+  });
+}
+async function flushPersistedStateNow() {
+  if (process.env.IZV_DISABLE_PERSIST === "1") return;
+  if (persistInFlight) {
+    persistQueued = true;
+    return;
+  }
+  persistInFlight = true;
+  persistQueued = false;
+  try {
+    const shardsToWrite = [...dirtyScopeShards.entries()];
+    dirtyScopeShards.clear();
+    const shouldWriteIndex = indexDirty;
+    indexDirty = false;
+    const shouldWriteReviews = reviewsDirty;
+    reviewsDirty = false;
+    if (shardsToWrite.length === 0 && !shouldWriteIndex && !shouldWriteReviews) return;
+    await mkdir(SCOPES_DIR, { recursive: true });
+    for (const [scopeId, shardObj] of shardsToWrite) {
+      await atomicWriteJson(scopeShardPath(scopeId), shardObj).catch(() => {
+      });
+    }
+    if (shouldWriteIndex) {
+      const entries = [...scopeIndex.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+      if (entries.length > MAX_INDEX_SCOPES) entries.length = MAX_INDEX_SCOPES;
+      await atomicWriteJson(SCOPES_INDEX_PATH, {
+        version: 2,
+        savedAt: Date.now(),
+        nextHistoryId,
+        entries
+      });
+    }
+    if (shouldWriteReviews) {
+      const outReviews = {};
+      for (const [k, v] of reviewsByPath.entries()) {
+        outReviews[k] = v;
+      }
+      await atomicWriteJson(REVIEWS_FILE_PATH, {
+        version: 2,
+        savedAt: Date.now(),
+        reviews: outReviews
+      });
+    }
+  } catch {
+  } finally {
+    persistInFlight = false;
+    if (persistQueued || dirtyScopeShards.size > 0 || indexDirty || reviewsDirty) {
+      persistQueued = false;
+      void flushPersistedStateNow();
+    }
+  }
+}
+function triggerDebouncedPersist() {
+  if (process.env.IZV_DISABLE_PERSIST === "1") return;
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void flushPersistedStateNow();
+  }, 200);
+  persistTimer.unref?.();
+}
+function schedulePersistScope(bucket) {
+  if (!bucket || !bucket.id) return;
+  updateScopeIndexFromBucket(bucket);
+  if (process.env.IZV_DISABLE_PERSIST === "1") return;
+  dirtyScopeShards.set(bucket.id, serializeScopeShard(bucket));
+  triggerDebouncedPersist();
+}
+function schedulePersistReviews() {
+  if (process.env.IZV_DISABLE_PERSIST === "1") return;
+  reviewsDirty = true;
+  triggerDebouncedPersist();
+}
+async function loadPersistedState() {
+  if (process.env.IZV_DISABLE_PERSIST === "1") return;
+  try {
+    const rawIdx = await readFile(SCOPES_INDEX_PATH, "utf-8");
+    const parsed = JSON.parse(rawIdx);
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.nextHistoryId === "number" && parsed.nextHistoryId > nextHistoryId) {
+        nextHistoryId = parsed.nextHistoryId;
+      }
+      if (Array.isArray(parsed.entries)) {
+        for (const e of parsed.entries) {
+          if (!e || typeof e.scopeId !== "string" || !e.scopeId) continue;
+          scopeIndex.set(e.scopeId, {
+            scopeId: e.scopeId,
+            shortId: typeof e.shortId === "string" ? e.shortId : shortScopeLabel(e.scopeId),
+            title: typeof e.title === "string" ? e.title : "Image Gallery",
+            count: typeof e.count === "number" ? e.count : 0,
+            mode: typeof e.mode === "string" ? e.mode : "single",
+            updatedAt: typeof e.updatedAt === "number" ? e.updatedAt : Date.now(),
+            historyCount: typeof e.historyCount === "number" ? e.historyCount : 0
+          });
+        }
+      }
+    }
+  } catch {
+  }
+  try {
+    const rawRev = await readFile(REVIEWS_FILE_PATH, "utf-8");
+    const parsed = JSON.parse(rawRev);
+    if (parsed?.reviews && typeof parsed.reviews === "object") {
+      for (const [k, v] of Object.entries(parsed.reviews)) {
+        if (v && typeof v === "object") reviewsByPath.set(k, v);
+      }
+    }
+  } catch {
+  }
+  try {
+    const rawLegacy = await readFile(LEGACY_STATE_FILE_PATH, "utf-8");
+    const parsed = JSON.parse(rawLegacy);
+    let migrated = false;
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.nextHistoryId === "number" && parsed.nextHistoryId > nextHistoryId) {
+        nextHistoryId = parsed.nextHistoryId;
+      }
+      if (Array.isArray(parsed.scopes)) {
+        for (const s of parsed.scopes) {
+          if (!s || typeof s.id !== "string" || !s.id) continue;
+          if (scopeIndex.has(s.id)) continue;
+          const b = hydrateBucketFromData(s.id, s);
+          updateScopeIndexFromBucket(b);
+          dirtyScopeShards.set(b.id, serializeScopeShard(b));
+          migrated = true;
+        }
+      }
+      if (parsed.reviews && typeof parsed.reviews === "object") {
+        for (const [k, v] of Object.entries(parsed.reviews)) {
+          if (v && typeof v === "object" && !reviewsByPath.has(k)) {
+            reviewsByPath.set(k, v);
+            reviewsDirty = true;
+            migrated = true;
+          }
+        }
+      }
+    }
+    if (migrated) {
+      await flushPersistedStateNow();
+    }
+  } catch {
+  }
+}
+function evictRamScopesIfNeeded(protectedKey) {
+  while (scopes.size > MAX_MEMORY_SCOPES) {
+    let oldestKey = "";
+    let oldestTs = Infinity;
+    for (const [k, b] of scopes.entries()) {
+      if (k === protectedKey || k === DEFAULT_SCOPE_ID) continue;
+      const hasClients = (sseClientsByScope.get(k)?.size || 0) > 0 || (wsClientsByScope.get(k)?.size || 0) > 0;
+      if (hasClients) continue;
+      if (b.updatedAt < oldestTs) {
+        oldestTs = b.updatedAt;
+        oldestKey = k;
+      }
+    }
+    if (!oldestKey) break;
+    scopes.delete(oldestKey);
+  }
+}
+async function ensureScopeLoaded(scopeId, { allowTranscriptRecovery = true } = {}) {
+  const key = normalizeScopeId(scopeId) || DEFAULT_SCOPE_ID;
+  let bucket = scopes.get(key);
+  if (bucket) {
+    scopes.delete(key);
+    scopes.set(key, bucket);
+    if (bucket.historyStack.length === 0 && allowTranscriptRecovery) {
+      await recoverScopeFromTranscript(bucket);
+    }
+    return bucket;
+  }
+  if (process.env.IZV_DISABLE_PERSIST !== "1") {
+    try {
+      const raw = await readFile(scopeShardPath(key), "utf-8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        bucket = hydrateBucketFromData(key, parsed);
+        scopes.set(key, bucket);
+        evictRamScopesIfNeeded(key);
+        if (bucket.historyStack.length === 0 && allowTranscriptRecovery) {
+          await recoverScopeFromTranscript(bucket);
+        }
+        return bucket;
+      }
+    } catch {
+    }
+  }
+  bucket = createScopeBucket(key);
+  scopes.set(key, bucket);
+  evictRamScopesIfNeeded(key);
+  if (allowTranscriptRecovery) {
+    await recoverScopeFromTranscript(bucket);
+  }
+  return bucket;
+}
+async function recoverScopeFromTranscript(bucket) {
+  if (!bucket || bucket.historyStack.length > 0) return false;
+  if (!UUID_RE.test(bucket.id) || recoveredTranscriptScopes.has(bucket.id)) return false;
+  recoveredTranscriptScopes.add(bucket.id);
+  const candidates = [
+    join(BRAIN_DIR, bucket.id, ".system_generated", "logs", "transcript_full.jsonl"),
+    join(BRAIN_DIR, bucket.id, ".system_generated", "logs", "transcript.jsonl")
+  ];
+  let raw = "";
+  for (const p of candidates) {
+    try {
+      raw = await readFile(p, "utf-8");
+      if (raw) break;
+    } catch {
+    }
+  }
+  if (!raw || !raw.includes("open_image_gallery")) return false;
+  const lines = raw.split("\n");
+  const recoveredCalls = [];
+  for (const line of lines) {
+    if (!line.includes("open_image_gallery")) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(obj.tool_calls)) continue;
+    for (const tc of obj.tool_calls) {
+      if (tc?.args?.ToolName !== "open_image_gallery") continue;
+      let a;
+      try {
+        a = typeof tc.args.Arguments === "string" ? JSON.parse(tc.args.Arguments) : tc.args.Arguments;
+      } catch {
+        continue;
+      }
+      if (!a || typeof a !== "object") continue;
+      if (Array.isArray(a.pairs) && a.pairs.length > 0 || Array.isArray(a.items) && a.items.length > 0 || Array.isArray(a.paths) && a.paths.length > 0 || typeof a.path === "string") {
+        recoveredCalls.push(a);
+      }
+    }
+  }
+  if (recoveredCalls.length === 0) return false;
+  const slice = recoveredCalls.slice(-MAX_HISTORY_ENTRIES);
+  let loadedAny = false;
+  for (const callArgs of slice) {
+    try {
+      const p = await buildGalleryPayload(callArgs, {
+        recordHistory: true,
+        scopeId: bucket.id,
+        explicitScope: true,
+        notifySubscribers: false
+      });
+      if (p.ok && (p.pairSlides && p.pairSlides.length > 0 || p.items && p.items.length > 0)) {
+        loadedAny = true;
+      }
+    } catch {
+    }
+  }
+  return loadedAny;
+}
 function normalizeScopeId(raw) {
   if (typeof raw !== "string") return "";
   const s = raw.trim();
@@ -36762,42 +37121,24 @@ function createScopeBucket(scopeId) {
     latestTitle: "Image Gallery",
     latestCount: 0,
     latestMode: "single",
+    latestSignature: "",
     latestPayload: null
   };
-}
-function getOrCreateScope(scopeId) {
-  const key = normalizeScopeId(scopeId) || DEFAULT_SCOPE_ID;
-  let bucket = scopes.get(key);
-  if (!bucket) {
-    bucket = createScopeBucket(key);
-    scopes.set(key, bucket);
-    if (scopes.size > MAX_SCOPES) {
-      let oldestKey = "";
-      let oldestTs = Infinity;
-      for (const [k, b] of scopes.entries()) {
-        if (k === key || k === DEFAULT_SCOPE_ID) continue;
-        const hasClients = (sseClientsByScope.get(k)?.size || 0) > 0 || (wsClientsByScope.get(k)?.size || 0) > 0;
-        if (hasClients) continue;
-        if (b.updatedAt < oldestTs) {
-          oldestTs = b.updatedAt;
-          oldestKey = k;
-        }
-      }
-      if (oldestKey) scopes.delete(oldestKey);
-    }
-  }
-  return bucket;
 }
 function shortScopeLabel(scopeId) {
   if (!scopeId || scopeId === DEFAULT_SCOPE_ID) return "default";
   return scopeId.length > 8 ? scopeId.slice(0, 8) : scopeId;
 }
-function listAvailableScopes(currentScopeId) {
-  const list = [];
+function queryArchivedScopes(currentScopeId, { query = "", offset = 0, limit = MAX_AVAILABLE_SCOPES_IN_PAYLOAD } = {}) {
+  const merged = /* @__PURE__ */ new Map();
+  for (const [id, entry] of scopeIndex.entries()) {
+    if (entry.historyCount === 0 && id !== currentScopeId) continue;
+    merged.set(id, { ...entry, isCurrent: id === currentScopeId });
+  }
   for (const b of scopes.values()) {
     if (b.historyStack.length === 0 && b.id !== currentScopeId) continue;
     const snap = b.historyCursor >= 0 ? b.historyStack[b.historyCursor] : b.historyStack[b.historyStack.length - 1];
-    list.push({
+    merged.set(b.id, {
       scopeId: b.id,
       shortId: shortScopeLabel(b.id),
       title: snap?.title || b.latestTitle || "Image Gallery",
@@ -36808,14 +37149,27 @@ function listAvailableScopes(currentScopeId) {
       isCurrent: b.id === currentScopeId
     });
   }
-  list.sort((a, b) => b.updatedAt - a.updatedAt);
-  if (list.length <= MAX_AVAILABLE_SCOPES_IN_PAYLOAD) return list;
-  const top = list.slice(0, MAX_AVAILABLE_SCOPES_IN_PAYLOAD);
-  if (currentScopeId && !top.some((s) => s.scopeId === currentScopeId)) {
-    const cur = list.find((s) => s.scopeId === currentScopeId);
-    if (cur) top[top.length - 1] = cur;
+  let list = [...merged.values()];
+  const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+  if (q) {
+    list = list.filter(
+      (s) => s.title.toLowerCase().includes(q) || s.scopeId.toLowerCase().includes(q) || s.shortId.toLowerCase().includes(q) || s.mode.toLowerCase().includes(q)
+    );
   }
-  return top;
+  list.sort((a, b) => b.updatedAt - a.updatedAt);
+  const total = list.length;
+  const start = Math.max(0, offset);
+  const maxItems = Math.max(1, Math.min(100, limit));
+  const slice = list.slice(start, start + maxItems);
+  if (!q && start === 0 && currentScopeId && !slice.some((s) => s.scopeId === currentScopeId)) {
+    const cur = list.find((s) => s.scopeId === currentScopeId);
+    if (cur && slice.length > 0) slice[slice.length - 1] = cur;
+  }
+  return {
+    scopes: slice,
+    total,
+    hasMore: start + slice.length < total
+  };
 }
 function getEventsUrl() {
   return eventsOrigin ? `${eventsOrigin}/events?t=${SERVER_TOKEN}` : "";
@@ -36850,6 +37204,7 @@ function sendWsJson(socket, obj) {
 function broadcastScopeUpdate(bucket, uiHash) {
   const msg = {
     type: "update",
+    sessionId: SESSION_ID,
     scopeId: bucket.id,
     revision: bucket.revision,
     uiHash: uiHash || "",
@@ -37054,12 +37409,16 @@ function applyDisambiguatedNames(items) {
   }
 }
 function getHistoryMeta(bucket) {
+  const { scopes: avail, total } = queryArchivedScopes(bucket.id, {
+    limit: MAX_AVAILABLE_SCOPES_IN_PAYLOAD
+  });
   return {
     scopeId: bucket.id,
     revision: bucket.revision,
     wsUrl: getWsUrl(),
     eventsUrl: getEventsUrl(),
-    availableScopes: listAvailableScopes(bucket.id),
+    availableScopes: avail,
+    totalScopesCount: total,
     historyIndex: bucket.historyCursor,
     historyCount: bucket.historyStack.length,
     historyList: bucket.historyStack.map((h, idx) => ({
@@ -37099,6 +37458,36 @@ function serializeReviewsForPaths(paths) {
     if (rev) out[p] = rev;
   }
   return out;
+}
+function listenWithPreferredPorts(srv, preferredPorts) {
+  const ports = process.env.IZV_EPHEMERAL_PORTS === "1" ? [0] : [...preferredPorts, 0];
+  return new Promise((resolvePort) => {
+    let idx = 0;
+    const tryNext = () => {
+      if (idx >= ports.length) {
+        resolvePort(0);
+        return;
+      }
+      const port = ports[idx++];
+      const onError = (err) => {
+        srv.off("listening", onListening);
+        if (err && (err.code === "EADDRINUSE" || err.code === "EACCES") && idx < ports.length) {
+          tryNext();
+        } else {
+          resolvePort(0);
+        }
+      };
+      const onListening = () => {
+        srv.off("error", onError);
+        const addr = srv.address();
+        resolvePort(addr && typeof addr === "object" ? addr.port : 0);
+      };
+      srv.once("error", onError);
+      srv.once("listening", onListening);
+      srv.listen(port, "127.0.0.1");
+    };
+    tryNext();
+  });
 }
 function startLocalImageServer() {
   return new Promise((resolveStart) => {
@@ -37167,22 +37556,16 @@ function startLocalImageServer() {
         res.end();
       }
     });
-    httpServer.on("error", () => {
-      localOrigin = "";
-      resolveStart("");
-    });
-    httpServer.listen(0, "127.0.0.1", () => {
-      const addr = httpServer.address();
-      if (addr && typeof addr === "object") {
-        localOrigin = `http://127.0.0.1:${addr.port}`;
-      }
+    imgHttpServer = httpServer;
+    void listenWithPreferredPorts(httpServer, [47821, 47822, 47823, 47824]).then((port) => {
+      localOrigin = port ? `http://127.0.0.1:${port}` : "";
       resolveStart(localOrigin);
     });
   });
 }
 function startLocalEventsServer() {
   return new Promise((resolveStart) => {
-    const sseServer = createServer((req, res) => {
+    const sseServer = createServer(async (req, res) => {
       try {
         if (req.method === "OPTIONS") {
           res.writeHead(204, {
@@ -37210,7 +37593,8 @@ function startLocalEventsServer() {
           return;
         }
         const scopeId = normalizeScopeId(url2.searchParams.get("scope")) || DEFAULT_SCOPE_ID;
-        const bucket = getOrCreateScope(scopeId);
+        const bucket = await ensureScopeLoaded(scopeId, { allowTranscriptRecovery: false });
+        if (req.destroyed || res.destroyed) return;
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
@@ -37221,6 +37605,8 @@ function startLocalEventsServer() {
         });
         res.flushHeaders?.();
         const hello = JSON.stringify({
+          type: "hello",
+          sessionId: SESSION_ID,
           scopeId: bucket.id,
           revision: bucket.revision,
           updatedAt: bucket.updatedAt
@@ -37257,7 +37643,7 @@ data: ${hello}
         res.end();
       }
     });
-    sseServer.on("upgrade", (req, socket) => {
+    sseServer.on("upgrade", async (req, socket) => {
       try {
         const url2 = new URL(req.url || "/", "http://127.0.0.1");
         const upgradeHdr = String(req.headers.upgrade || "").toLowerCase();
@@ -37279,7 +37665,8 @@ Sec-WebSocket-Accept: ${accept}\r
         );
         socket.setNoDelay?.(true);
         const scopeId = normalizeScopeId(url2.searchParams.get("scope")) || DEFAULT_SCOPE_ID;
-        const bucket = getOrCreateScope(scopeId);
+        const bucket = await ensureScopeLoaded(scopeId, { allowTranscriptRecovery: false });
+        if (socket.destroyed) return;
         let clients = wsClientsByScope.get(bucket.id);
         if (!clients) {
           clients = /* @__PURE__ */ new Set();
@@ -37321,6 +37708,7 @@ Sec-WebSocket-Accept: ${accept}\r
         socket.on("error", cleanup);
         sendWsJson(socket, {
           type: "hello",
+          sessionId: SESSION_ID,
           scopeId: bucket.id,
           revision: bucket.revision,
           updatedAt: bucket.updatedAt
@@ -37329,16 +37717,14 @@ Sec-WebSocket-Accept: ${accept}\r
         socket.destroy();
       }
     });
-    sseServer.on("error", () => {
-      eventsOrigin = "";
-      eventsWsOrigin = "";
-      resolveStart("");
-    });
-    sseServer.listen(0, "127.0.0.1", () => {
-      const addr = sseServer.address();
-      if (addr && typeof addr === "object") {
-        eventsOrigin = `http://127.0.0.1:${addr.port}`;
-        eventsWsOrigin = `ws://127.0.0.1:${addr.port}`;
+    eventsHttpServer = sseServer;
+    void listenWithPreferredPorts(sseServer, [47825, 47826, 47827, 47828]).then((port) => {
+      if (port) {
+        eventsOrigin = `http://127.0.0.1:${port}`;
+        eventsWsOrigin = `ws://127.0.0.1:${port}`;
+      } else {
+        eventsOrigin = "";
+        eventsWsOrigin = "";
       }
       resolveStart(eventsOrigin);
     });
@@ -37616,28 +38002,65 @@ async function buildGalleryPayload({
   let pairSpecs = normalizePairSpecs(rawPairs);
   let specs = normalizeRawSpecs(rawPaths, rawLabels, rawItems);
   const hasExplicitInput = pairSpecs.length > 0 || specs.length > 0 || Boolean(rawPath);
-  let resolvedScopeId = normalizeScopeId(rawScopeId);
-  if (!resolvedScopeId) {
-    if (!hasExplicitInput && lastActiveScopeId && scopes.has(lastActiveScopeId)) {
-      resolvedScopeId = lastActiveScopeId;
-    } else {
-      resolvedScopeId = DEFAULT_SCOPE_ID;
-    }
+  const normalizedRequestedScope = normalizeScopeId(rawScopeId);
+  if (!normalizedRequestedScope && !hasExplicitInput) {
+    const uiHash2 = await getGalleryUiHash();
+    const defaultBucket = scopes.get(DEFAULT_SCOPE_ID) || createScopeBucket(DEFAULT_SCOPE_ID);
+    const { scopes: avail, total } = queryArchivedScopes("", {
+      limit: MAX_AVAILABLE_SCOPES_IN_PAYLOAD
+    });
+    return {
+      ok: true,
+      sessionId: SESSION_ID,
+      uiHash: uiHash2,
+      scopeId: "",
+      scopePinned: false,
+      isEmptyLauncher: true,
+      revision: 0,
+      wsUrl: getWsUrl(),
+      eventsUrl: getEventsUrl(),
+      availableScopes: avail,
+      totalScopesCount: total,
+      title: "Image Gallery",
+      directory: "",
+      parentDir: "",
+      subdirs: [],
+      items: [],
+      isPairDeck: false,
+      skipped: [],
+      activeIndex: -1,
+      compareIndex: -1,
+      mode: mode || "single",
+      pinA: false,
+      pairMode: false,
+      reviews: {},
+      quickPlaces: await getQuickPlaces(defaultBucket),
+      isCustomSet: false,
+      historyIndex: -1,
+      historyCount: 0,
+      historyList: []
+    };
   }
-  const bucket = getOrCreateScope(resolvedScopeId);
-  const scopePinned = Boolean(explicitScope || hasExplicitInput);
+  const resolvedScopeId = normalizedRequestedScope || DEFAULT_SCOPE_ID;
+  const bucket = await ensureScopeLoaded(resolvedScopeId, {
+    allowTranscriptRecovery: !hasExplicitInput
+  });
+  const scopePinned = Boolean(explicitScope || normalizedRequestedScope);
   const quickPlaces = await getQuickPlaces(bucket);
-  const finalizeMutation = (payload, uiHash2) => {
+  const finalizeMutation = (payload, uiHash2, signature = "") => {
+    const sig = signature || payload.signature || `${payload.title || ""}:${payload.items?.length || 0}`;
     if (recordHistory) {
       bucket.revision += 1;
       bucket.updatedAt = Date.now();
       bucket.latestTitle = payload.title || bucket.latestTitle;
       bucket.latestCount = payload.isPairDeck ? payload.pairSlides?.length || 0 : payload.items?.length || 0;
       bucket.latestMode = payload.mode || bucket.latestMode;
-      lastActiveScopeId = bucket.id;
+      bucket.latestSignature = sig;
+      schedulePersistScope(bucket);
     }
     const enriched = {
       ...payload,
+      signature: sig,
       scopePinned,
       ...getHistoryMeta(bucket)
     };
@@ -37775,8 +38198,8 @@ async function buildGalleryPayload({
       commonDir,
       true
     );
+    const sig = `pairs:${title2}:${validPairSpecs.map((p) => `${p.a}::${p.b}`).join("|")}|ext:${validStandaloneSpecs.map((s) => s.rawPath).join("|")}`;
     if (recordHistory && pairSlides.length > 0) {
-      const sig = `pairs:${title2}:${validPairSpecs.map((p) => `${p.a}::${p.b}`).join("|")}|ext:${validStandaloneSpecs.map((s) => s.rawPath).join("|")}`;
       pushHistorySnapshot(bucket, {
         id: `h${nextHistoryId++}`,
         signature: sig,
@@ -37826,7 +38249,8 @@ async function buildGalleryPayload({
         quickPlaces: await getQuickPlaces(bucket),
         isCustomSet: true
       },
-      uiHash2
+      uiHash2,
+      sig
     );
   }
   if (specs.length > 0) {
@@ -37912,8 +38336,8 @@ async function buildGalleryPayload({
       true,
       commonDir
     );
+    const sig = `custom:${title2}:${validSpecs.map((s) => s.rawPath).join("|")}`;
     if (recordHistory && items2.length > 0) {
-      const sig = `custom:${title2}:${validSpecs.map((s) => s.rawPath).join("|")}`;
       pushHistorySnapshot(bucket, {
         id: `h${nextHistoryId++}`,
         signature: sig,
@@ -37961,8 +38385,12 @@ async function buildGalleryPayload({
         quickPlaces: await getQuickPlaces(bucket),
         isCustomSet: true
       },
-      uiHash2
+      uiHash2,
+      sig
     );
+  }
+  if (!rawPath && bucket.historyStack.length === 0) {
+    await recoverScopeFromTranscript(bucket);
   }
   if (!rawPath && bucket.historyCursor >= 0 && bucket.historyStack[bucket.historyCursor]) {
     const snap = bucket.historyStack[bucket.historyCursor];
@@ -38396,12 +38824,15 @@ j(
   "gallery_history",
   {
     title: "Navigate Gallery Set History",
-    description: "Lists or jumps to a previous curated set, pair deck, folder, or parallel session scope.",
+    description: "Lists, searches across all archived sessions, or jumps to a previous curated set, pair deck, folder, or session scope.",
     inputSchema: external_exports.object({
-      action: external_exports.enum(["list", "goto", "switch_scope"]),
+      action: external_exports.enum(["list", "goto", "switch_scope", "search_scopes"]),
       index: external_exports.number().int().min(0).optional(),
       scope: external_exports.string().optional(),
-      targetScope: external_exports.string().optional()
+      targetScope: external_exports.string().optional(),
+      query: external_exports.string().optional(),
+      offset: external_exports.number().int().min(0).optional(),
+      limit: external_exports.number().int().min(1).max(100).optional()
     }),
     _meta: {
       ui: {
@@ -38409,9 +38840,31 @@ j(
       }
     }
   },
-  async ({ action, index, scope, targetScope }) => {
-    const activeScopeId = normalizeScopeId(scope) || DEFAULT_SCOPE_ID;
-    const bucket = getOrCreateScope(activeScopeId);
+  async ({ action, index, scope, targetScope, query, offset, limit }) => {
+    const activeScopeId = normalizeScopeId(scope);
+    if (action === "search_scopes") {
+      const q = typeof query === "string" ? query.trim() : "";
+      if (UUID_RE.test(q) && !scopeIndex.has(q)) {
+        await ensureScopeLoaded(q, { allowTranscriptRecovery: true });
+      }
+      const res = queryArchivedScopes(activeScopeId, {
+        query: q,
+        offset: typeof offset === "number" ? offset : 0,
+        limit: typeof limit === "number" ? limit : 30
+      });
+      return {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          ok: true,
+          scopes: res.scopes,
+          total: res.total,
+          hasMore: res.hasMore
+        }
+      };
+    }
+    const bucket = await ensureScopeLoaded(activeScopeId || DEFAULT_SCOPE_ID, {
+      allowTranscriptRecovery: Boolean(activeScopeId)
+    });
     if (action === "list") {
       return {
         content: [{ type: "text", text: "ok" }],
@@ -38419,10 +38872,10 @@ j(
       };
     }
     if (action === "switch_scope") {
-      const nextId = normalizeScopeId(targetScope) || activeScopeId;
-      const targetBucket = getOrCreateScope(nextId);
+      const nextId = normalizeScopeId(targetScope) || bucket.id;
+      const targetBucket = await ensureScopeLoaded(nextId, { allowTranscriptRecovery: true });
       const uiHash = await getGalleryUiHash();
-      if (targetBucket.latestPayload) {
+      if (targetBucket.latestPayload && targetBucket.latestPayload.sessionId === SESSION_ID) {
         const snap3 = targetBucket.historyCursor >= 0 ? targetBucket.historyStack[targetBucket.historyCursor] : targetBucket.historyStack[targetBucket.historyStack.length - 1];
         if (snap3 && targetBucket.historyCursor === targetBucket.historyStack.length - 1) {
           return {
@@ -38466,6 +38919,7 @@ j(
       };
     }
     bucket.historyCursor = index;
+    schedulePersistScope(bucket);
     const snap = bucket.historyStack[index];
     const payload = await buildGalleryPayload(buildSnapshotBrowseArgs(snap), {
       recordHistory: false,
@@ -38496,9 +38950,29 @@ j(
     }
   },
   async ({ scope, sinceRevision }) => {
-    const scopeId = normalizeScopeId(scope) || DEFAULT_SCOPE_ID;
-    const bucket = getOrCreateScope(scopeId);
+    const scopeId = normalizeScopeId(scope);
     const uiHash = await getGalleryUiHash();
+    if (!scopeId) {
+      const { scopes: avail, total } = queryArchivedScopes("", {
+        limit: MAX_AVAILABLE_SCOPES_IN_PAYLOAD
+      });
+      return {
+        content: [{ type: "text", text: "unchanged" }],
+        structuredContent: {
+          ok: true,
+          unchanged: true,
+          sessionId: SESSION_ID,
+          uiHash,
+          scopeId: "",
+          revision: 0,
+          wsUrl: getWsUrl(),
+          eventsUrl: getEventsUrl(),
+          availableScopes: avail,
+          totalScopesCount: total
+        }
+      };
+    }
+    const bucket = await ensureScopeLoaded(scopeId, { allowTranscriptRecovery: true });
     if (typeof sinceRevision === "number" && bucket.revision <= sinceRevision) {
       return {
         content: [{ type: "text", text: "unchanged" }],
@@ -38511,7 +38985,7 @@ j(
         }
       };
     }
-    if (bucket.latestPayload) {
+    if (bucket.latestPayload && bucket.latestPayload.sessionId === SESSION_ID) {
       return {
         content: [{ type: "text", text: "updated" }],
         structuredContent: {
@@ -38527,14 +39001,15 @@ j(
       };
     }
     if (bucket.historyStack.length > 0) {
-      const snap = bucket.historyStack[bucket.historyStack.length - 1];
-      bucket.historyCursor = bucket.historyStack.length - 1;
+      const snap = bucket.historyCursor >= 0 && bucket.historyCursor < bucket.historyStack.length ? bucket.historyStack[bucket.historyCursor] : bucket.historyStack[bucket.historyStack.length - 1];
       const payload = await buildGalleryPayload(buildSnapshotBrowseArgs(snap), {
         recordHistory: false,
         scopeId: bucket.id,
         explicitScope: true,
         notifySubscribers: false
       });
+      const { availableScopes: _omitScopes, quickPlaces: _omitQuick, ...leanPayload } = payload;
+      bucket.latestPayload = leanPayload;
       return {
         content: [{ type: "text", text: "updated" }],
         structuredContent: { ...payload, unchanged: false, scopePinned: true }
@@ -38584,6 +39059,7 @@ j(
           }
         }
       }
+      schedulePersistReviews();
     }
     return {
       content: [{ type: "text", text: "ok" }],
@@ -38824,7 +39300,24 @@ j(
   }
 );
 async function main() {
-  await Promise.all([startLocalImageServer(), startLocalEventsServer()]);
+  await Promise.all([
+    loadPersistedState(),
+    startLocalImageServer(),
+    startLocalEventsServer()
+  ]);
+  const gracefulShutdown = () => {
+    try {
+      imgHttpServer?.close();
+    } catch {
+    }
+    try {
+      eventsHttpServer?.close();
+    } catch {
+    }
+    void flushPersistedStateNow().finally(() => process.exit(0));
+  };
+  process.once("SIGTERM", gracefulShutdown);
+  process.once("SIGINT", gracefulShutdown);
   await Promise.all([
     getHtmlCached(VIEWER_HTML_PATH).catch(() => {
     }),

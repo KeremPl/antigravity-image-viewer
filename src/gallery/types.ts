@@ -103,10 +103,13 @@ export type GalleryPayload = {
   uiHash?: string;
   scopeId?: string;
   scopePinned?: boolean;
+  isEmptyLauncher?: boolean;
+  signature?: string;
   revision?: number;
   wsUrl?: string;
   eventsUrl?: string;
   availableScopes?: ScopeSummary[];
+  totalScopesCount?: number;
   title?: string;
   isCustomSet?: boolean;
   isPairDeck?: boolean;
